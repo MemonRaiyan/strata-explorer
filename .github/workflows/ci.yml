@@ -26,9 +26,6 @@ jobs:
       - name: Build optimized release executable
         run: cargo build --release --locked
 
-      - name: Prepare portable binary
-        run: Copy-Item target\release\strata-explorer.exe target\release\strata-explorer-portable-x64.exe
-
       - name: Build one-click Windows installer (Inno Setup)
         run: |
           if (!(Get-Command iscc -ErrorAction SilentlyContinue)) {
@@ -36,19 +33,26 @@ jobs:
           }
           & iscc installer\strata-explorer.iss
 
+      - name: Create permanent version-free download aliases
+        run: |
+          $setup = Get-ChildItem installer\Output\StrataExplorer-Setup-*.exe | Select-Object -First 1
+          Copy-Item $setup.FullName installer\Output\StrataExplorer-Setup.exe -Force
+          Copy-Item target\release\strata-explorer.exe target\release\StrataExplorer-Portable.exe -Force
+
       - name: Upload installer & portable build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: strata-explorer-windows-x64
           path: |
-            installer\Output\StrataExplorer-Setup-*.exe
-            target\release\strata-explorer-portable-x64.exe
+            installer\Output\StrataExplorer-Setup*.exe
+            target\release\StrataExplorer-Portable.exe
 
       - name: Publish GitHub Release assets on version tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            installer\Output\StrataExplorer-Setup.exe
             installer\Output\StrataExplorer-Setup-*.exe
-            target\release\strata-explorer-portable-x64.exe
+            target\release\StrataExplorer-Portable.exe
           generate_release_notes: true

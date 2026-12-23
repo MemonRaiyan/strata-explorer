@@ -8,14 +8,28 @@ A lightweight, fast, **non-freezing** native **Windows file manager and explorer
 
 ---
 
-## Download (One-Click Install)
+## Install in One Click (No Git, No Cloning, No Rust Needed)
 
-Grab the latest ready-to-run build from the [**Releases**](../../releases/latest) page — no coding or Rust install needed:
+### Option 1 — Direct Download (Easiest)
 
-| Download | Description |
+Click a button below to download the latest Windows binary directly:
+
+| One-Click Download | Description |
 |---|---|
-| **`StrataExplorer-Setup-v0.3.0.exe`** | **Recommended** — One-click Windows installer (per-user, no admin prompt, Start Menu + optional Desktop shortcut + Uninstaller) |
-| **`strata-explorer-portable-x64.exe`** | Zero-install portable single executable (~6.5 MB) |
+| **[Download Installer (`StrataExplorer-Setup.exe`)](https://github.com/MemonRaiyan/strata-explorer/releases/latest/download/StrataExplorer-Setup.exe)** | **Recommended** — Double-click to install (per-user, no admin prompt, Start Menu + Desktop shortcut + Uninstaller) |
+| **[Download Portable (`StrataExplorer-Portable.exe`)](https://github.com/MemonRaiyan/strata-explorer/releases/latest/download/StrataExplorer-Portable.exe)** | Single standalone `.exe` (~6.5 MB), runs directly with no installation |
+
+*(Or browse all versions on the [**Releases**](../../releases/latest) page.)*
+
+### Option 2 — One-Line PowerShell Command
+
+Open **PowerShell** on any Windows 10/11 PC and paste:
+
+```powershell
+irm https://raw.githubusercontent.com/MemonRaiyan/strata-explorer/main/install.ps1 | iex
+```
+
+That automatically downloads the latest release, installs Strata Explorer (no admin required), creates shortcuts, and launches it!
 
 ---
 

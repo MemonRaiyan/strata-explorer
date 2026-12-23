@@ -4,7 +4,7 @@
 
 #define MyAppName "Strata Explorer"
 #define MyAppVersion "0.3.0"
-#define MyAppPublisher "Strata Explorer Contributors"
+#define MyAppPublisher "MemonRaiyan"
 #define MyAppExeName "strata-explorer.exe"
 
 [Setup]
