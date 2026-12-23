@@ -1,0 +1,4 @@
+# Statically link the MSVC C runtime so strata-explorer.exe runs on ANY Windows 10/11 PC
+# without requiring Microsoft Visual C++ Redistributable (VCRUNTIME140.dll).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

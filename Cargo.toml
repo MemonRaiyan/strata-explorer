@@ -1,11 +1,10 @@
 [package]
 name = "strata-explorer"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 license = "MIT"
 authors = ["MemonRaiyan <raiyanmemon8509@gmail.com>"]
 repository = "https://github.com/MemonRaiyan/strata-explorer"
-homepage = "https://github.com/MemonRaiyan/strata-explorer"
 keywords = ["windows", "file-manager", "explorer", "egui", "rust"]
 categories = ["filesystem", "gui"]
 description = "Lightweight, high-speed Windows file manager with formal Light/Dark UI, async transfers, multi-type sorting, and importance/risk/system classification"

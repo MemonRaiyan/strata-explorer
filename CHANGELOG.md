@@ -2,6 +2,12 @@
 
 All notable changes to **Strata Explorer** are documented here.
 
+## [0.3.1] - 2026-12-23
+
+### Fixed
+- **Eliminated `VCRUNTIME140.dll not found` error on clean Windows PCs**: added `.cargo/config.toml` with `target-feature=+crt-static` so the MSVC C runtime is statically linked inside `strata-explorer.exe`. No Visual C++ Redistributable is required on any Windows 10/11 computer.
+- Added `permissions: contents: write` to GitHub Actions release workflow so tagged releases publish automatically.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
