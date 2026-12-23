@@ -29,6 +29,7 @@ pub struct FileEntry {
     pub magic_mismatch: bool,
     pub attrs: FileAttrs,
     pub safety: Classification,
+    pub restore_target: Option<PathBuf>,
 }
 
 impl FileEntry {
@@ -427,6 +428,8 @@ pub struct AppSettings {
     pub group_by: GroupBy,
     pub sort: SortSpec,
     pub show_hidden: bool,
+    pub safe_mode: bool,
+    pub read_only_mode: bool,
     pub show_inspector: bool,
     pub show_sidebar: bool,
     pub pinned: Vec<PathBuf>,
@@ -442,7 +445,9 @@ impl Default for AppSettings {
             view_mode: ViewMode::Details,
             group_by: GroupBy::Category,
             sort: SortSpec::default(),
-            show_hidden: false,
+            show_hidden: true, // Show every file across drives, hidden, and system corners!
+            safe_mode: true,   // Built-in Safe Guard warns before risky opens or system deletes
+            read_only_mode: false,
             show_inspector: true,
             show_sidebar: true,
             pinned: Vec::new(),

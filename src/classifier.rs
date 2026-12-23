@@ -419,9 +419,7 @@ pub fn is_related(
     let topic_match = if reference.tokens.is_empty() {
         false
     } else {
-        tokenize_stem(name_lower, ext)
-            .iter()
-            .any(|t| reference.tokens.contains(t))
+        has_shared_token(&reference.tokens, name_lower, ext)
     };
 
     match mode {
@@ -430,6 +428,18 @@ pub fn is_related(
         RelatedMode::SameExtension => same_ext,
         RelatedMode::SameCategory => same_cat,
     }
+}
+
+/// Zero-allocation stem token overlap check for high-speed filtering of 100k+ files.
+fn has_shared_token(ref_tokens: &HashSet<String>, name_lower: &str, ext: &str) -> bool {
+    let stem = if !ext.is_empty() && name_lower.len() > ext.len() + 1 {
+        &name_lower[..name_lower.len() - ext.len() - 1]
+    } else {
+        name_lower
+    };
+    stem.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 3 && !STOP_TOKENS.contains(t) && !t.chars().all(|c| c.is_ascii_digit()))
+        .any(|t| ref_tokens.contains(t))
 }
 
 #[cfg(test)]

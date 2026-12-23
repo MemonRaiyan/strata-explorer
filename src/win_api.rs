@@ -264,6 +264,7 @@ pub struct FileAttrs {
     pub system: bool,
     pub readonly: bool,
     pub archive: bool,
+    pub reparse_point: bool,
 }
 
 #[cfg(windows)]
@@ -273,6 +274,7 @@ pub fn attrs_from_raw(raw: u32) -> FileAttrs {
         hidden: (raw & 0x2) != 0,
         system: (raw & 0x4) != 0,
         archive: (raw & 0x20) != 0,
+        reparse_point: (raw & 0x400) != 0,
     }
 }
 
@@ -309,4 +311,36 @@ pub fn quick_access_folders() -> Vec<(String, PathBuf)> {
         out.push(("Music".into(), p));
     }
     out.into_iter().filter(|(_, p)| p.exists()).collect()
+}
+
+/// System & hidden corners so users can inspect every part of Windows safely.
+pub fn system_corner_folders() -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    if let Ok(p) = std::env::var("TEMP") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            out.push(("Temp Files".into(), pb));
+        }
+    }
+    if let Some(p) = dirs::config_dir() {
+        if p.exists() {
+            out.push(("AppData".into(), p));
+        }
+    }
+    if let Some(p) = dirs::cache_dir() {
+        if p.exists() {
+            out.push(("LocalAppData".into(), p));
+        }
+    }
+    for (lbl, raw) in [
+        ("ProgramData", "C:\\ProgramData"),
+        ("Windows", "C:\\Windows"),
+        ("Program Files", "C:\\Program Files"),
+    ] {
+        let pb = PathBuf::from(raw);
+        if pb.exists() {
+            out.push((lbl.into(), pb));
+        }
+    }
+    out
 }

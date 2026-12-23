@@ -1,5 +1,5 @@
 use crate::classifier::{
-    classify_safety, is_related, tokenize_stem, RelatedMode, RelatedReference, SafetyTag,
+    classify_safety, tokenize_stem, RelatedMode, RelatedReference, SafetyTag,
 };
 use crate::file_types::{known_extension_count, FileCategory};
 use crate::icons::{category_color, paint_category_icon};
@@ -10,14 +10,14 @@ use crate::model::{
 };
 use crate::preview::{InspectorContent, PreviewManager};
 use crate::scanner::{
-    filter_and_sort, format_count, format_datetime, format_size, format_speed, spawn_folder_size,
-    spawn_scan, ScanEvent,
+    format_count, format_datetime, format_size, format_speed, spawn_folder_size,
+    spawn_recycle_scan, spawn_scan, spawn_view_compute, ScanEvent, ViewSnapshot,
 };
 use crate::theme::{apply_theme, Palette};
 use crate::transfer::{spawn_transfer, ConflictPolicy, TransferEvent, TransferOp};
 use crate::win_api::{
     list_drives, move_to_trash, open_terminal_here, open_with_default, quick_access_folders,
-    reveal_in_explorer,
+    reveal_in_explorer, system_corner_folders,
 };
 use eframe::egui::{
     self, Align, Button, CentralPanel, Color32, CornerRadius, Frame, Id, Key, Layout, Margin,
@@ -30,12 +30,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowseScope {
+    Folder,
+    AllDrives,
+    RecycleBin,
+}
+
 #[derive(Clone)]
 enum Modal {
     NewFolder(String),
     NewFile(String),
-    Rename { path: PathBuf, name: String },
-    ConfirmDelete { paths: Vec<PathBuf>, permanent: bool },
+    Rename {
+        path: PathBuf,
+        name: String,
+    },
+    ConfirmDelete {
+        paths: Vec<PathBuf>,
+        permanent: bool,
+        has_system: bool,
+        confirmed_system: bool,
+    },
+    ConfirmRiskyOpen {
+        path: PathBuf,
+        name: String,
+        reason: String,
+        magic: Option<String>,
+    },
     Transfer {
         sources: Vec<PathBuf>,
         op: TransferOp,
@@ -61,7 +82,8 @@ pub struct StrataApp {
     settings: AppSettings,
     palette: Palette,
 
-    // Navigation
+    // Navigation & virtual scopes
+    scope: BrowseScope,
     current_dir: PathBuf,
     address_input: String,
     editing_address: bool,
@@ -70,11 +92,12 @@ pub struct StrataApp {
     history: Vec<PathBuf>,
     history_pos: usize,
     quick_access: Vec<(String, PathBuf)>,
+    system_corners: Vec<(String, PathBuf)>,
     drives: Vec<DriveInfo>,
     drives_tx: Sender<Vec<DriveInfo>>,
     drives_rx: Receiver<Vec<DriveInfo>>,
 
-    // Entries & scan state
+    // Entries & async compute pipeline (UI thread NEVER sorts/filters!)
     entries: Vec<FileEntry>,
     filtered_indices: Vec<usize>,
     entry_index_by_path: HashMap<PathBuf, usize>,
@@ -84,7 +107,16 @@ pub struct StrataApp {
     mismatch_count: usize,
     total_visible_bytes: u64,
     total_bytes: u64,
+    skipped_dirs: usize,
 
+    compute_gen: u64,
+    compute_tx: Sender<ViewSnapshot>,
+    compute_rx: Receiver<ViewSnapshot>,
+    compute_pending: bool,
+    compute_scheduled_at: Option<f64>,
+    last_compute_sent_at: f64,
+
+    // Scan state
     scan_gen: u64,
     scan_cancel: Option<Arc<AtomicBool>>,
     scanning: bool,
@@ -94,7 +126,6 @@ pub struct StrataApp {
     scan_rx: Receiver<ScanEvent>,
     recursive: bool,
     deep_magic: bool,
-    needs_refilter: bool,
 
     // Async transfer queue
     transfer_tx: Sender<TransferEvent>,
@@ -125,6 +156,7 @@ impl StrataApp {
         let settings = AppSettings::load();
         let palette = apply_theme(&cc.egui_ctx, settings.dark_mode);
         let (scan_tx, scan_rx) = channel();
+        let (compute_tx, compute_rx) = channel();
         let (transfer_tx, transfer_rx) = channel();
         let (drives_tx, drives_rx) = channel();
 
@@ -140,6 +172,7 @@ impl StrataApp {
             deep_magic: settings.deep_scan_auto,
             settings,
             palette,
+            scope: BrowseScope::Folder,
             current_dir: start_dir.clone(),
             address_input: start_dir.to_string_lossy().into_owned(),
             editing_address: false,
@@ -148,6 +181,7 @@ impl StrataApp {
             history: vec![start_dir.clone()],
             history_pos: 0,
             quick_access: quick_access_folders(),
+            system_corners: system_corner_folders(),
             drives: Vec::new(),
             drives_tx,
             drives_rx,
@@ -160,6 +194,13 @@ impl StrataApp {
             mismatch_count: 0,
             total_visible_bytes: 0,
             total_bytes: 0,
+            skipped_dirs: 0,
+            compute_gen: 0,
+            compute_tx,
+            compute_rx,
+            compute_pending: false,
+            compute_scheduled_at: None,
+            last_compute_sent_at: -10.0,
             scan_gen: 0,
             scan_cancel: None,
             scanning: false,
@@ -168,7 +209,6 @@ impl StrataApp {
             scan_tx,
             scan_rx,
             recursive: false,
-            needs_refilter: false,
             transfer_tx,
             transfer_rx,
             active_transfer: None,
@@ -186,7 +226,6 @@ impl StrataApp {
             last_drive_refresh: 0.0,
         };
 
-        // Load drives & initial directory off the UI thread so frame 1 paints instantly!
         app.refresh_drives_async(&cc.egui_ctx);
         app.start_scan(&cc.egui_ctx);
         app
@@ -202,9 +241,65 @@ impl StrataApp {
         });
     }
 
+    fn stop_scan(&mut self) {
+        if let Some(old) = self.scan_cancel.take() {
+            old.store(true, Ordering::Relaxed);
+        }
+        self.scanning = false;
+    }
+
+    fn schedule_compute(&mut self, ctx: &egui::Context, delay_secs: f64) {
+        let now = ctx.input(|i| i.time);
+        let due = now + delay_secs;
+        self.compute_scheduled_at = Some(match self.compute_scheduled_at {
+            Some(existing) => existing.min(due),
+            None => due,
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis((delay_secs * 1000.0) as u64 + 10));
+    }
+
+    fn dispatch_compute_now(&mut self, ctx: &egui::Context) {
+        self.compute_scheduled_at = None;
+        self.compute_gen += 1;
+        let gen = self.compute_gen;
+        self.compute_pending = true;
+        self.last_compute_sent_at = ctx.input(|i| i.time);
+
+        let arc_entries = Arc::new(self.entries.clone());
+        let filter = self.filter.clone();
+        let sort = self.settings.sort;
+        let tx = self.compute_tx.clone();
+        let ctx_c = ctx.clone();
+        spawn_view_compute(gen, arc_entries, filter, sort, tx, move || {
+            ctx_c.request_repaint()
+        });
+    }
+
+    fn reset_view_buffers(&mut self) {
+        self.entries.clear();
+        self.filtered_indices.clear();
+        self.entry_index_by_path.clear();
+        self.cat_stats.clear();
+        self.safety_counts = SafetyCounts::default();
+        self.ext_stats.clear();
+        self.mismatch_count = 0;
+        self.total_bytes = 0;
+        self.total_visible_bytes = 0;
+        self.skipped_dirs = 0;
+        self.compute_gen += 1;
+        self.compute_pending = false;
+        self.compute_scheduled_at = None;
+        self.scan_elapsed_ms = None;
+        self.scan_error = None;
+        self.selected.clear();
+        self.last_clicked = None;
+        self.preview.clear_thumbs();
+        self.preview.clear_preview();
+    }
+
     fn navigate_to(&mut self, ctx: &egui::Context, path: PathBuf, push_history: bool) {
         if !path.exists() || !path.is_dir() {
-            self.toast(ctx, format!("Folder not found: {}", path.display()), true);
+            self.toast(ctx, format!("Folder unavailable: {}", path.display()), true);
             return;
         }
         let clean = strip_verbatim(&path);
@@ -217,19 +312,67 @@ impl StrataApp {
                 self.history_pos = self.history.len() - 1;
             }
         }
+        self.scope = BrowseScope::Folder;
         self.current_dir = clean.clone();
         self.address_input = clean.to_string_lossy().into_owned();
         self.editing_address = false;
-        self.selected.clear();
-        self.last_clicked = None;
         self.filter.selected_ext = None;
         if matches!(self.filter.safety, SafetyFilter::Related | SafetyFilter::NonRelated) {
             self.filter.safety = SafetyFilter::All;
         }
         self.filter.related_ref = None;
-        self.preview.clear_thumbs();
-        self.preview.clear_preview();
         self.start_scan(ctx);
+    }
+
+    fn open_all_drives(&mut self, ctx: &egui::Context) {
+        self.stop_scan();
+        self.scope = BrowseScope::AllDrives;
+        self.recursive = true;
+        self.editing_address = false;
+        self.address_input = "All Drives (Every Corner)".into();
+        self.scan_gen += 1;
+        let gen = self.scan_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_cancel = Some(cancel.clone());
+        self.reset_view_buffers();
+        self.scanning = true;
+
+        let roots: Vec<PathBuf> = if self.drives.is_empty() {
+            vec![PathBuf::from("C:\\")]
+        } else {
+            self.drives.iter().map(|d| d.path.clone()).collect()
+        };
+        let ctx_c = ctx.clone();
+        spawn_scan(
+            gen,
+            roots,
+            true,
+            self.deep_magic,
+            cancel,
+            self.scan_tx.clone(),
+            move || ctx_c.request_repaint(),
+        );
+    }
+
+    fn open_recycle_bin(&mut self, ctx: &egui::Context) {
+        self.stop_scan();
+        self.scope = BrowseScope::RecycleBin;
+        self.editing_address = false;
+        self.address_input = "Recycle Bin (All Drives)".into();
+        self.scan_gen += 1;
+        let gen = self.scan_gen;
+        self.reset_view_buffers();
+        self.scanning = true;
+
+        let drives = if self.drives.is_empty() {
+            list_drives()
+        } else {
+            self.drives.clone()
+        };
+        let ctx_c = ctx.clone();
+        spawn_recycle_scan(gen, drives, self.scan_tx.clone(), move || {
+            ctx_c.request_repaint()
+        });
     }
 
     fn go_back(&mut self, ctx: &egui::Context) {
@@ -249,6 +392,11 @@ impl StrataApp {
     }
 
     fn go_up(&mut self, ctx: &egui::Context) {
+        if self.scope != BrowseScope::Folder {
+            let p = self.current_dir.clone();
+            self.navigate_to(ctx, p, false);
+            return;
+        }
         if let Some(parent) = self.current_dir.parent() {
             let p = parent.to_path_buf();
             self.navigate_to(ctx, p, true);
@@ -256,37 +404,66 @@ impl StrataApp {
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
-        if let Some(old) = self.scan_cancel.take() {
-            old.store(true, Ordering::Relaxed);
+        match self.scope {
+            BrowseScope::AllDrives => {
+                self.open_all_drives(ctx);
+                return;
+            }
+            BrowseScope::RecycleBin => {
+                self.open_recycle_bin(ctx);
+                return;
+            }
+            BrowseScope::Folder => {}
         }
+        self.stop_scan();
         self.scan_gen += 1;
         let gen = self.scan_gen;
         let cancel = Arc::new(AtomicBool::new(false));
         self.scan_cancel = Some(cancel.clone());
-
-        self.entries.clear();
-        self.filtered_indices.clear();
-        self.entry_index_by_path.clear();
-        self.cat_stats.clear();
-        self.safety_counts = SafetyCounts::default();
-        self.ext_stats.clear();
-        self.mismatch_count = 0;
-        self.total_bytes = 0;
-        self.total_visible_bytes = 0;
+        self.reset_view_buffers();
         self.scanning = true;
-        self.scan_elapsed_ms = None;
-        self.scan_error = None;
 
         let ctx_clone = ctx.clone();
         spawn_scan(
             gen,
-            self.current_dir.clone(),
+            vec![self.current_dir.clone()],
             self.recursive,
             self.deep_magic,
             cancel,
             self.scan_tx.clone(),
             move || ctx_clone.request_repaint(),
         );
+    }
+
+    fn guard_read_only(&mut self, ctx: &egui::Context) -> bool {
+        if self.settings.read_only_mode {
+            self.toast(
+                ctx,
+                "Read-Only mode is ON — turn it off in the toolbar to make changes.".into(),
+                true,
+            );
+            return true;
+        }
+        false
+    }
+
+    fn request_delete(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, permanent: bool) {
+        if paths.is_empty() || self.guard_read_only(ctx) {
+            return;
+        }
+        let has_system = paths.iter().any(|p| {
+            self.entry_index_by_path
+                .get(p)
+                .map(|&i| self.entries[i].safety.is_system)
+                .unwrap_or(false)
+        });
+        let force_perm = permanent || self.scope == BrowseScope::RecycleBin;
+        self.modal = Some(Modal::ConfirmDelete {
+            paths,
+            permanent: force_perm,
+            has_system,
+            confirmed_system: !has_system,
+        });
     }
 
     fn start_transfer(
@@ -296,20 +473,13 @@ impl StrataApp {
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
     ) {
-        if sources.is_empty() {
+        if sources.is_empty() || self.guard_read_only(ctx) {
             return;
-        }
-        if !dest_dir.exists() {
-            if let Err(e) = std::fs::create_dir_all(&dest_dir) {
-                self.toast(ctx, format!("Cannot create destination: {e}"), true);
-                return;
-            }
         }
         if self.active_transfer.is_some() {
             self.toast(ctx, "A transfer is already running — wait or cancel it first.".into(), true);
             return;
         }
-
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_transfer = Some(ActiveTransfer {
             op,
@@ -334,7 +504,23 @@ impl StrataApp {
         );
     }
 
+    fn restore_from_recycle(&mut self, ctx: &egui::Context, entry: &FileEntry) {
+        if self.guard_read_only(ctx) {
+            return;
+        }
+        let Some(ref orig) = entry.restore_target else {
+            return;
+        };
+        let Some(dest_dir) = orig.parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        self.start_transfer(ctx, TransferOp::Move, vec![entry.path.clone()], dest_dir);
+    }
+
     fn paste_clipboard(&mut self, ctx: &egui::Context) {
+        if self.scope != BrowseScope::Folder || self.guard_read_only(ctx) {
+            return;
+        }
         let Some(clip) = self.clipboard.clone() else {
             return;
         };
@@ -354,7 +540,8 @@ impl StrataApp {
             self.drives = drives;
         }
 
-        let mut dirty = false;
+        let mut got_new_data = false;
+        let mut scan_just_finished = false;
         while let Ok(ev) = self.scan_rx.try_recv() {
             match ev {
                 ScanEvent::Batch { gen, entries } if gen == self.scan_gen => {
@@ -363,17 +550,20 @@ impl StrataApp {
                         self.entry_index_by_path.insert(entry.path.clone(), idx);
                         self.entries.push(entry);
                     }
-                    dirty = true;
+                    got_new_data = true;
                 }
                 ScanEvent::Done {
                     gen,
                     elapsed_ms,
+                    skipped_dirs,
                     error,
                 } if gen == self.scan_gen => {
                     self.scanning = false;
                     self.scan_elapsed_ms = Some(elapsed_ms);
+                    self.skipped_dirs = skipped_dirs;
                     self.scan_error = error;
-                    dirty = true;
+                    scan_just_finished = true;
+                    got_new_data = true;
                 }
                 ScanEvent::MagicUpdates { gen, updates } if gen == self.scan_gen => {
                     for (path, cat, label, mime, mismatch) in updates {
@@ -390,7 +580,6 @@ impl StrataApp {
                                 e.description_lower = e.description.to_ascii_lowercase();
                                 e.mime = mime;
                             }
-                            // Re-evaluate Risky/Safety tag now that magic header is known!
                             e.safety = classify_safety(
                                 &e.path,
                                 &e.name_lower,
@@ -403,13 +592,13 @@ impl StrataApp {
                             );
                         }
                     }
-                    dirty = true;
+                    got_new_data = true;
                 }
                 ScanEvent::FolderSize { path, bytes, items } => {
                     if let Some(&idx) = self.entry_index_by_path.get(&path) {
                         self.entries[idx].dir_size = Some(bytes);
                         if self.settings.sort.primary == SortColumn::Size {
-                            dirty = true;
+                            self.schedule_compute(ctx, 0.0);
                         }
                     }
                     self.toast(
@@ -423,6 +612,38 @@ impl StrataApp {
                     );
                 }
                 _ => {}
+            }
+        }
+
+        // Apply latest completed background view snapshot (zero UI-thread sorting!)
+        while let Ok(snap) = self.compute_rx.try_recv() {
+            if snap.gen == self.compute_gen {
+                self.filtered_indices = snap.filtered_indices;
+                self.cat_stats = snap.cat_stats;
+                self.safety_counts = snap.safety_counts;
+                self.ext_stats = snap.ext_stats;
+                self.mismatch_count = snap.mismatch_count;
+                self.total_visible_bytes = snap.total_visible_bytes;
+                self.total_bytes = snap.total_bytes;
+                self.compute_pending = false;
+            }
+        }
+
+        // Throttle background recomputes during streaming scans so UI stays silky smooth!
+        if scan_just_finished {
+            self.dispatch_compute_now(ctx);
+        } else if got_new_data {
+            let now = ctx.input(|i| i.time);
+            if now - self.last_compute_sent_at >= 0.25 {
+                self.dispatch_compute_now(ctx);
+            } else {
+                self.schedule_compute(ctx, 0.22);
+            }
+        }
+
+        if let Some(due) = self.compute_scheduled_at {
+            if ctx.input(|i| i.time) >= due {
+                self.dispatch_compute_now(ctx);
             }
         }
 
@@ -459,7 +680,11 @@ impl StrataApp {
                 } => {
                     self.active_transfer = None;
                     if cancelled {
-                        self.toast(ctx, format!("{} cancelled ({files_done} completed).", op.past()), true);
+                        self.toast(
+                            ctx,
+                            format!("{} cancelled ({files_done} completed).", op.past()),
+                            true,
+                        );
                     } else if let Some(err) = error {
                         self.toast(ctx, format!("Transfer warning: {err}"), true);
                     } else {
@@ -482,21 +707,19 @@ impl StrataApp {
                             false,
                         );
                     }
-                    if dest_dir == self.current_dir || op == TransferOp::Move {
+                    if dest_dir == self.current_dir
+                        || op == TransferOp::Move
+                        || self.scope == BrowseScope::RecycleBin
+                    {
                         self.start_scan(ctx);
                     }
                     self.refresh_drives_async(ctx);
                 }
             }
         }
-
-        if dirty || self.needs_refilter {
-            self.recompute_stats_and_filter();
-            self.needs_refilter = false;
-        }
     }
 
-    fn set_related_from_entry(&mut self, entry: &FileEntry, show_related: bool) {
+    fn set_related_from_entry(&mut self, ctx: &egui::Context, entry: &FileEntry, show_related: bool) {
         let mut r = RelatedReference {
             tokens: tokenize_stem(&entry.name_lower, &entry.ext),
             exts: Default::default(),
@@ -513,14 +736,13 @@ impl StrataApp {
         } else {
             SafetyFilter::NonRelated
         };
-        self.needs_refilter = true;
+        self.schedule_compute(ctx, 0.0);
     }
 
     fn ensure_related_ref(&mut self) {
         if self.filter.related_ref.is_some() {
             return;
         }
-        // Use currently selected file if any
         if let Some(p) = self.selected.iter().next().cloned() {
             if let Some(&idx) = self.entry_index_by_path.get(&p) {
                 let e = &self.entries[idx];
@@ -538,7 +760,6 @@ impl StrataApp {
                 return;
             }
         }
-        // Otherwise pick the most common non-folder category in the folder as smart reference
         let dominant = self
             .cat_stats
             .iter()
@@ -553,81 +774,6 @@ impl StrataApp {
             r.categories.insert(cat);
             self.filter.related_ref = Some(r);
         }
-    }
-
-    fn recompute_stats_and_filter(&mut self) {
-        let mut stats: HashMap<FileCategory, CategoryCount> = HashMap::new();
-        let mut ext_map: HashMap<String, (usize, u64, FileCategory)> = HashMap::new();
-        let mut sc = SafetyCounts::default();
-        let mut mismatches = 0usize;
-        let mut total_bytes = 0u64;
-
-        let rel_ref = self.filter.related_ref.clone();
-        let rel_mode = self.filter.related_mode;
-
-        for e in &self.entries {
-            if !self.filter.show_hidden && (e.attrs.hidden || e.attrs.system) {
-                continue;
-            }
-            let st = stats.entry(e.category).or_default();
-            st.count += 1;
-            if !e.is_dir {
-                st.bytes = st.bytes.saturating_add(e.size);
-                total_bytes = total_bytes.saturating_add(e.size);
-                let key = if e.ext.is_empty() {
-                    "(no ext)".to_string()
-                } else {
-                    e.ext.clone()
-                };
-                let es = ext_map.entry(key).or_insert((0, 0, e.category));
-                es.0 += 1;
-                es.1 = es.1.saturating_add(e.size);
-            }
-            if e.safety.is_important {
-                sc.important += 1;
-            }
-            if e.safety.primary == SafetyTag::Standard {
-                sc.standard += 1;
-            }
-            if e.safety.is_non_important {
-                sc.non_important += 1;
-            }
-            if e.safety.is_risky {
-                sc.risky += 1;
-            }
-            if e.safety.is_system {
-                sc.system += 1;
-            }
-            if let Some(ref r) = rel_ref {
-                if is_related(r, &e.name_lower, &e.ext, e.category, rel_mode) {
-                    sc.related += 1;
-                } else {
-                    sc.non_related += 1;
-                }
-            }
-            if e.magic_mismatch {
-                mismatches += 1;
-            }
-        }
-
-        let mut ext_stats: Vec<(String, usize, u64, FileCategory)> = ext_map
-            .into_iter()
-            .map(|(k, (c, b, cat))| (k, c, b, cat))
-            .collect();
-        ext_stats.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        self.cat_stats = stats;
-        self.safety_counts = sc;
-        self.ext_stats = ext_stats;
-        self.mismatch_count = mismatches;
-        self.total_bytes = total_bytes;
-
-        self.filtered_indices = filter_and_sort(&self.entries, &self.filter, &self.settings.sort);
-        self.total_visible_bytes = self
-            .filtered_indices
-            .iter()
-            .map(|&i| self.entries[i].effective_size())
-            .sum();
     }
 
     fn toast(&mut self, ctx: &egui::Context, msg: String, is_err: bool) {
@@ -695,15 +841,45 @@ impl StrataApp {
     }
 
     fn activate_entry(&mut self, ctx: &egui::Context, path: &Path) {
-        if path.is_dir() {
+        // Use cached entry metadata so we NEVER block the UI thread checking disk!
+        let info = self.entry_index_by_path.get(path).map(|&i| {
+            let e = &self.entries[i];
+            (
+                e.is_dir,
+                e.safety.is_risky,
+                e.safety.risk_score,
+                e.name.clone(),
+                e.safety.reason.clone(),
+                e.magic_label.clone(),
+            )
+        });
+
+        if let Some((is_dir, is_risky, risk_score, name, reason, magic)) = info {
+            if is_dir {
+                self.navigate_to(ctx, path.to_path_buf(), true);
+                return;
+            }
+            if self.settings.safe_mode && is_risky && risk_score >= 2 {
+                self.modal = Some(Modal::ConfirmRiskyOpen {
+                    path: path.to_path_buf(),
+                    name,
+                    reason,
+                    magic,
+                });
+                return;
+            }
+            if let Err(e) = open_with_default(path) {
+                self.toast(ctx, format!("Could not open: {e}"), true);
+            }
+        } else if path.is_dir() {
             self.navigate_to(ctx, path.to_path_buf(), true);
         } else if let Err(e) = open_with_default(path) {
             self.toast(ctx, format!("Could not open: {e}"), true);
         }
     }
 
-    fn open_transfer_modal(&mut self, op: TransferOp, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
+    fn open_transfer_modal(&mut self, ctx: &egui::Context, op: TransferOp, paths: Vec<PathBuf>) {
+        if paths.is_empty() || self.guard_read_only(ctx) {
             return;
         }
         let default_dest = dirs::document_dir()
@@ -773,7 +949,7 @@ impl StrataApp {
 
         if ctx.input(|i| i.key_pressed(Key::Backspace)) {
             self.go_up(ctx);
-        } else if ctrl && shift && ctx.input(|i| i.key_pressed(Key::N)) {
+        } else if ctrl && shift && ctx.input(|i| i.key_pressed(Key::N)) && !self.guard_read_only(ctx) {
             self.modal = Some(Modal::NewFolder("New Folder".into()));
         } else if ctrl && ctx.input(|i| i.key_pressed(Key::A)) {
             self.selected = self
@@ -783,44 +959,58 @@ impl StrataApp {
                 .collect();
         } else if ctrl && ctx.input(|i| i.key_pressed(Key::C)) && !self.selected.is_empty() {
             let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
-            self.toast(ctx, format!("Copied {} item(s) — navigate & press Ctrl+V", paths.len()), false);
+            self.toast(
+                ctx,
+                format!("Copied {} item(s) — navigate & press Ctrl+V", paths.len()),
+                false,
+            );
             self.clipboard = Some(FileClipboard {
                 mode: ClipboardMode::Copy,
                 paths,
             });
         } else if ctrl && ctx.input(|i| i.key_pressed(Key::X)) && !self.selected.is_empty() {
-            let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
-            self.toast(ctx, format!("Cut {} item(s) — navigate & press Ctrl+V", paths.len()), false);
-            self.clipboard = Some(FileClipboard {
-                mode: ClipboardMode::Cut,
-                paths,
-            });
+            if !self.guard_read_only(ctx) {
+                let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
+                self.toast(
+                    ctx,
+                    format!("Cut {} item(s) — navigate & press Ctrl+V", paths.len()),
+                    false,
+                );
+                self.clipboard = Some(FileClipboard {
+                    mode: ClipboardMode::Cut,
+                    paths,
+                });
+            }
         } else if ctrl && ctx.input(|i| i.key_pressed(Key::V)) {
             self.paste_clipboard(ctx);
         } else if ctrl && ctx.input(|i| i.key_pressed(Key::T)) && !self.selected.is_empty() {
             let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
-            self.open_transfer_modal(TransferOp::Copy, paths);
+            self.open_transfer_modal(ctx, TransferOp::Copy, paths);
         } else if ctx.input(|i| i.key_pressed(Key::F2)) && self.selected.len() == 1 {
-            if let Some(p) = self.selected.iter().next().cloned() {
-                let name = p
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.modal = Some(Modal::Rename { path: p, name });
+            if !self.guard_read_only(ctx) {
+                if let Some(p) = self.selected.iter().next().cloned() {
+                    let name = p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.modal = Some(Modal::Rename { path: p, name });
+                }
             }
         } else if ctx.input(|i| i.key_pressed(Key::Delete)) && !self.selected.is_empty() {
             let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
-            self.modal = Some(Modal::ConfirmDelete {
-                paths,
-                permanent: shift,
-            });
+            self.request_delete(ctx, paths, shift);
         } else if ctx.input(|i| i.key_pressed(Key::Enter)) && self.selected.len() == 1 {
             if let Some(p) = self.selected.iter().next().cloned() {
                 self.activate_entry(ctx, &p);
             }
         } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.selected.clear();
-            self.preview.clear_preview();
+            if self.scanning {
+                self.stop_scan();
+                self.dispatch_compute_now(ctx);
+            } else {
+                self.selected.clear();
+                self.preview.clear_preview();
+            }
         }
     }
 
@@ -856,7 +1046,7 @@ impl StrataApp {
                     }
                     if ui
                         .add_enabled(
-                            self.current_dir.parent().is_some(),
+                            self.scope != BrowseScope::Folder || self.current_dir.parent().is_some(),
                             Button::new("↑").min_size(Vec2::new(28.0, 26.0)),
                         )
                         .on_hover_text("Up one folder (Alt+Up / Backspace)")
@@ -864,7 +1054,16 @@ impl StrataApp {
                     {
                         self.go_up(ctx);
                     }
-                    if ui
+                    if self.scanning {
+                        if ui
+                            .button(RichText::new("Stop").color(p.danger))
+                            .on_hover_text("Stop active scan immediately (Esc)")
+                            .clicked()
+                        {
+                            self.stop_scan();
+                            self.dispatch_compute_now(ctx);
+                        }
+                    } else if ui
                         .add(Button::new("↻").min_size(Vec2::new(28.0, 26.0)))
                         .on_hover_text("Refresh (F5)")
                         .clicked()
@@ -875,8 +1074,8 @@ impl StrataApp {
 
                     ui.add_space(4.0);
 
-                    // Breadcrumb / Address Bar
-                    let avail = (ui.available_width() - 520.0).max(160.0);
+                    // Address / Breadcrumb Bar
+                    let avail = (ui.available_width() - 600.0).max(140.0);
                     Frame::new()
                         .fill(p.bg_elevated)
                         .stroke(Stroke::new(
@@ -908,48 +1107,68 @@ impl StrataApp {
                                 }
                             } else {
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    let crumbs = build_breadcrumbs(&self.current_dir);
-                                    let max_show = crumbs.len();
-                                    ScrollArea::horizontal()
-                                        .id_salt("breadcrumb_scroll")
-                                        .scroll_bar_visibility(
-                                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                                        )
-                                        .max_width(avail - 30.0)
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                for (i, (label, path)) in
-                                                    crumbs.into_iter().enumerate()
-                                                {
-                                                    let is_last = i + 1 == max_show;
-                                                    let txt = RichText::new(label).size(12.5).color(
-                                                        if is_last {
-                                                            p.text_primary
-                                                        } else {
-                                                            p.text_secondary
-                                                        },
-                                                    );
-                                                    if ui
-                                                        .add(
-                                                            Button::new(txt)
-                                                                .frame(false)
-                                                                .min_size(Vec2::new(0.0, 20.0)),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        self.navigate_to(ctx, path, true);
-                                                    }
-                                                    if !is_last {
-                                                        ui.label(
-                                                            RichText::new("›")
-                                                                .size(12.0)
-                                                                .color(p.text_muted),
-                                                        );
-                                                    }
-                                                }
-                                            });
-                                        });
+                                    match self.scope {
+                                        BrowseScope::AllDrives => {
+                                            ui.label(
+                                                RichText::new("All Drives — Every File & Corner")
+                                                    .size(12.2)
+                                                    .strong()
+                                                    .color(p.accent),
+                                            );
+                                        }
+                                        BrowseScope::RecycleBin => {
+                                            ui.label(
+                                                RichText::new("Recycle Bin — All Drives")
+                                                    .size(12.2)
+                                                    .strong()
+                                                    .color(p.warn),
+                                            );
+                                        }
+                                        BrowseScope::Folder => {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            let crumbs = build_breadcrumbs(&self.current_dir);
+                                            let max_show = crumbs.len();
+                                            ScrollArea::horizontal()
+                                                .id_salt("breadcrumb_scroll")
+                                                .scroll_bar_visibility(
+                                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                                )
+                                                .max_width(avail - 38.0)
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        for (i, (label, path)) in
+                                                            crumbs.into_iter().enumerate()
+                                                        {
+                                                            let is_last = i + 1 == max_show;
+                                                            let txt = RichText::new(label)
+                                                                .size(12.2)
+                                                                .color(if is_last {
+                                                                    p.text_primary
+                                                                } else {
+                                                                    p.text_secondary
+                                                                });
+                                                            if ui
+                                                                .add(
+                                                                    Button::new(txt)
+                                                                        .frame(false)
+                                                                        .min_size(Vec2::new(0.0, 20.0)),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.navigate_to(ctx, path, true);
+                                                            }
+                                                            if !is_last {
+                                                                ui.label(
+                                                                    RichText::new("›")
+                                                                        .size(12.0)
+                                                                        .color(p.text_muted),
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                        }
+                                    }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui
                                             .small_button("Path")
@@ -968,10 +1187,10 @@ impl StrataApp {
 
                     ui.add_space(4.0);
 
-                    // Smart Search
+                    // Smart Search (debounced async — zero typing lag!)
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.filter.search)
-                            .desired_width(180.0)
+                            .desired_width(165.0)
                             .hint_text("Search files..."),
                     );
                     if self.focus_search {
@@ -979,23 +1198,55 @@ impl StrataApp {
                         self.focus_search = false;
                     }
                     if search_resp.changed() {
-                        self.needs_refilter = true;
+                        self.schedule_compute(ctx, 0.08);
                     }
                     search_resp.on_hover_text(
                         "Search operators:\n• type:pdf,image,video,code\n• tag:important,risky,system,temp\n• ext:png,docx or *.mkv\n• size:>10mb or size:<500kb",
                     );
 
+                    // Built-in Safe System Guards
+                    let safe_lbl = if self.settings.safe_mode {
+                        RichText::new("Safe Guard").color(p.ok)
+                    } else {
+                        RichText::new("Guard Off").color(p.warn)
+                    };
+                    if ui
+                        .selectable_label(self.settings.safe_mode, safe_lbl)
+                        .on_hover_text("Warns before opening Risky files or deleting protected System files")
+                        .clicked()
+                    {
+                        self.settings.safe_mode = !self.settings.safe_mode;
+                        self.settings.save();
+                    }
+                    if ui
+                        .selectable_label(
+                            self.settings.read_only_mode,
+                            if self.settings.read_only_mode {
+                                RichText::new("Read-Only").color(p.warn)
+                            } else {
+                                RichText::new("Read-Only").color(p.text_muted)
+                            },
+                        )
+                        .on_hover_text("Lock browsing to read-only (blocks delete/move/rename/create)")
+                        .clicked()
+                    {
+                        self.settings.read_only_mode = !self.settings.read_only_mode;
+                        self.settings.save();
+                    }
+
                     if ui
                         .selectable_label(self.recursive, "Subfolders")
-                        .on_hover_text("Scan all subfolders recursively in parallel")
+                        .on_hover_text("Scan all subfolders recursively (skips symlink loops safely)")
                         .clicked()
                     {
                         self.recursive = !self.recursive;
-                        self.start_scan(ctx);
+                        if self.scope == BrowseScope::Folder {
+                            self.start_scan(ctx);
+                        }
                     }
                     if ui
                         .selectable_label(self.deep_magic, "Deep Scan")
-                        .on_hover_text("Inspect file header signatures to catch renamed/spoofed risky files")
+                        .on_hover_text("Inspect file header bytes to detect renamed/spoofed risky files")
                         .clicked()
                     {
                         self.deep_magic = !self.deep_magic;
@@ -1003,30 +1254,23 @@ impl StrataApp {
                         self.settings.save();
                         self.start_scan(ctx);
                     }
-                    if ui.button("Stats").on_hover_text("Folder analytics").clicked() {
+                    if ui.button("Stats").clicked() {
                         self.modal = Some(Modal::Analytics);
                     }
                     if ui
                         .selectable_label(self.settings.show_inspector, "Details")
-                        .on_hover_text("Toggle Inspector / Preview pane")
                         .clicked()
                     {
                         self.settings.show_inspector = !self.settings.show_inspector;
                         self.settings.save();
                         self.update_inspector_selection(ctx);
                     }
-
-                    // Prominent formal Light / Dark toggle
                     let theme_lbl = if self.settings.dark_mode {
                         "Light Mode"
                     } else {
                         "Dark Mode"
                     };
-                    if ui
-                        .button(theme_lbl)
-                        .on_hover_text("Switch between formal Light and Dark appearance")
-                        .clicked()
-                    {
+                    if ui.button(theme_lbl).clicked() {
                         self.settings.dark_mode = !self.settings.dark_mode;
                         self.settings.save();
                         self.palette = apply_theme(ctx, self.settings.dark_mode);
@@ -1045,7 +1289,7 @@ impl StrataApp {
                     .stroke(Stroke::new(1.0_f32, p.border)),
             )
             .show(ctx, |ui| {
-                // Row 1: Importance / Relatedness / Risk / System Filter Pills
+                // Row 1: Importance / Related / Risk / System
                 ui.horizontal(|ui| {
                     ScrollArea::horizontal()
                         .id_salt("safety_chips_scroll")
@@ -1086,7 +1330,7 @@ impl StrataApp {
                                         } else {
                                             sf
                                         };
-                                        self.needs_refilter = true;
+                                        self.schedule_compute(ctx, 0.0);
                                     }
                                 }
 
@@ -1108,7 +1352,7 @@ impl StrataApp {
                                                     )
                                                     .clicked()
                                                 {
-                                                    self.needs_refilter = true;
+                                                    self.schedule_compute(ctx, 0.0);
                                                 }
                                             }
                                         });
@@ -1126,7 +1370,7 @@ impl StrataApp {
 
                 ui.add_space(4.0);
 
-                // Row 2: File Type Chips + Proportional Breakdown Bar
+                // Row 2: Type Chips
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Type:").size(11.0).color(p.text_muted));
                     ScrollArea::horizontal()
@@ -1137,7 +1381,7 @@ impl StrataApp {
                                 let all_active = self.filter.selected_categories.is_empty();
                                 if draw_pill_simple(ui, "All Types", p.accent, all_active, p) {
                                     self.filter.selected_categories.clear();
-                                    self.needs_refilter = true;
+                                    self.schedule_compute(ctx, 0.0);
                                 }
                                 let multi = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
                                 for cat in FileCategory::ALL {
@@ -1149,7 +1393,7 @@ impl StrataApp {
                                     let col = category_color(cat, p.dark);
                                     if draw_pill(ui, cat.label(), st.count, col, selected, p) {
                                         self.filter.toggle_category(cat, multi);
-                                        self.needs_refilter = true;
+                                        self.schedule_compute(ctx, 0.0);
                                     }
                                 }
                                 if self.mismatch_count > 0 {
@@ -1163,7 +1407,7 @@ impl StrataApp {
                                         p,
                                     ) {
                                         self.filter.only_mismatches = !self.filter.only_mismatches;
-                                        self.needs_refilter = true;
+                                        self.schedule_compute(ctx, 0.0);
                                     }
                                 }
                             });
@@ -1171,15 +1415,15 @@ impl StrataApp {
                 });
 
                 ui.add_space(3.0);
-                self.ui_breakdown_bar(ui);
+                self.ui_breakdown_bar(ctx, ui);
                 ui.add_space(4.0);
 
-                // Row 3: Formal Sorting, Secondary Sort, Filters, View Switch, and File Actions
+                // Row 3: Sorting, Filters, View Switch, and Actions
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Sort:").size(11.0).color(p.text_muted));
                     egui::ComboBox::from_id_salt("sort_primary_combo")
                         .selected_text(self.settings.sort.primary.label())
-                        .width(96.0)
+                        .width(92.0)
                         .show_ui(ui, |ui| {
                             for col in SortColumn::ALL {
                                 if ui
@@ -1187,18 +1431,17 @@ impl StrataApp {
                                     .clicked()
                                 {
                                     self.settings.save();
-                                    self.needs_refilter = true;
+                                    self.schedule_compute(ctx, 0.0);
                                 }
                             }
                         });
                     if ui
                         .small_button(if self.settings.sort.primary_asc { "▲ Asc" } else { "▼ Desc" })
-                        .on_hover_text("Toggle ascending / descending order")
                         .clicked()
                     {
                         self.settings.sort.primary_asc = !self.settings.sort.primary_asc;
                         self.settings.save();
-                        self.needs_refilter = true;
+                        self.schedule_compute(ctx, 0.0);
                     }
 
                     ui.label(RichText::new("Then:").size(11.0).color(p.text_muted));
@@ -1210,7 +1453,7 @@ impl StrataApp {
                         .unwrap_or("None");
                     egui::ComboBox::from_id_salt("sort_secondary_combo")
                         .selected_text(sec_label)
-                        .width(86.0)
+                        .width(82.0)
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_label(self.settings.sort.secondary.is_none(), "None")
@@ -1218,7 +1461,7 @@ impl StrataApp {
                             {
                                 self.settings.sort.secondary = None;
                                 self.settings.save();
-                                self.needs_refilter = true;
+                                self.schedule_compute(ctx, 0.0);
                             }
                             for col in SortColumn::ALL {
                                 let active =
@@ -1230,77 +1473,78 @@ impl StrataApp {
                                     );
                                     self.settings.sort.secondary = Some((col, asc));
                                     self.settings.save();
-                                    self.needs_refilter = true;
+                                    self.schedule_compute(ctx, 0.0);
                                 }
                             }
                         });
 
-                    // Quick Sort Presets Menu
                     egui::ComboBox::from_id_salt("sort_presets_combo")
                         .selected_text("Presets")
-                        .width(72.0)
+                        .width(68.0)
                         .show_ui(ui, |ui| {
                             if ui.selectable_label(false, "Important First").clicked() {
                                 self.settings.sort.preset_important_first();
                                 self.settings.save();
-                                self.needs_refilter = true;
+                                self.schedule_compute(ctx, 0.0);
                             }
                             if ui.selectable_label(false, "Risky First").clicked() {
                                 self.settings.sort.preset_risky_first();
                                 self.settings.save();
-                                self.needs_refilter = true;
+                                self.schedule_compute(ctx, 0.0);
                             }
                             if ui.selectable_label(false, "Type → Largest").clicked() {
                                 self.settings.sort.preset_type_size();
                                 self.settings.save();
-                                self.needs_refilter = true;
+                                self.schedule_compute(ctx, 0.0);
                             }
                             if ui.selectable_label(false, "Type → Name (A–Z)").clicked() {
                                 self.settings.sort.preset_type_name();
                                 self.settings.save();
-                                self.needs_refilter = true;
+                                self.schedule_compute(ctx, 0.0);
                             }
                             if ui.selectable_label(false, "Largest First").clicked() {
                                 self.settings.sort.primary = SortColumn::Size;
                                 self.settings.sort.primary_asc = false;
                                 self.settings.sort.secondary = None;
                                 self.settings.save();
-                                self.needs_refilter = true;
+                                self.schedule_compute(ctx, 0.0);
                             }
                             if ui.selectable_label(false, "Newest First").clicked() {
                                 self.settings.sort.primary = SortColumn::Modified;
                                 self.settings.sort.primary_asc = false;
                                 self.settings.sort.secondary = None;
                                 self.settings.save();
-                                self.needs_refilter = true;
+                                self.schedule_compute(ctx, 0.0);
                             }
                         });
 
-                    let ff = ui.checkbox(&mut self.settings.sort.folders_first, "Folders first");
-                    if ff.changed() {
+                    if ui
+                        .checkbox(&mut self.settings.sort.folders_first, "Folders first")
+                        .changed()
+                    {
                         self.settings.save();
-                        self.needs_refilter = true;
+                        self.schedule_compute(ctx, 0.0);
                     }
 
                     ui.separator();
 
-                    // Extension / Size / Date / Hidden
                     let ext_label = self
                         .filter
                         .selected_ext
                         .as_deref()
                         .map(|e| format!(".{e}"))
                         .unwrap_or_else(|| "All exts".into());
+                    let mut ext_changed = false;
                     egui::ComboBox::from_id_salt("ext_filter_combo")
                         .selected_text(ext_label)
-                        .width(78.0)
+                        .width(76.0)
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_label(self.filter.selected_ext.is_none(), "All extensions")
                                 .clicked()
                             {
                                 self.filter.selected_ext = None;
-                                self.needs_refilter = true;
+                                ext_changed = true;
                             }
                             for (ext, count, bytes, cat) in self.ext_stats.iter().take(40) {
                                 if ext == "(no ext)" {
@@ -1318,68 +1562,67 @@ impl StrataApp {
                                     .clicked()
                                 {
                                     self.filter.selected_ext = Some(ext.clone());
-                                    self.needs_refilter = true;
+                                    ext_changed = true;
                                 }
                             }
                         });
+                    if ext_changed {
+                        self.schedule_compute(ctx, 0.0);
+                    }
 
                     egui::ComboBox::from_id_salt("size_filter_combo")
                         .selected_text(self.filter.size_filter.label())
-                        .width(88.0)
+                        .width(86.0)
                         .show_ui(ui, |ui| {
                             for sf in SizeFilter::ALL {
                                 if ui
                                     .selectable_value(&mut self.filter.size_filter, sf, sf.label())
                                     .clicked()
                                 {
-                                    self.needs_refilter = true;
+                                    self.schedule_compute(ctx, 0.0);
                                 }
                             }
                         });
 
                     egui::ComboBox::from_id_salt("date_filter_combo")
                         .selected_text(self.filter.date_filter.label())
-                        .width(82.0)
+                        .width(80.0)
                         .show_ui(ui, |ui| {
                             for df in DateFilter::ALL {
                                 if ui
                                     .selectable_value(&mut self.filter.date_filter, df, df.label())
                                     .clicked()
                                 {
-                                    self.needs_refilter = true;
+                                    self.schedule_compute(ctx, 0.0);
                                 }
                             }
                         });
 
                     if ui
-                        .selectable_label(self.filter.show_hidden, "Hidden")
-                        .on_hover_text("Show hidden & protected OS system files")
+                        .selectable_label(self.filter.show_hidden, "All Files")
+                        .on_hover_text("Show hidden, protected, and OS system files")
                         .clicked()
                     {
                         self.filter.show_hidden = !self.filter.show_hidden;
                         self.settings.show_hidden = self.filter.show_hidden;
                         self.settings.save();
-                        self.needs_refilter = true;
+                        self.schedule_compute(ctx, 0.0);
                     }
 
                     if self.filter.is_active() {
-                        if ui.button(RichText::new("Clear Filters").color(p.danger)).clicked() {
+                        if ui.button(RichText::new("Clear").color(p.danger)).clicked() {
                             self.filter.clear();
-                            self.needs_refilter = true;
+                            self.schedule_compute(ctx, 0.0);
                         }
                     }
 
-                    // Right-aligned view switch + fast file operations
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         for (mode, label) in [
                             (ViewMode::Grid, "Grid"),
                             (ViewMode::Grouped, "Grouped"),
                             (ViewMode::Details, "Table"),
                         ] {
-                            if ui
-                                .selectable_label(self.settings.view_mode == mode, label)
-                                .clicked()
-                            {
+                            if ui.selectable_label(self.settings.view_mode == mode, label).clicked() {
                                 self.settings.view_mode = mode;
                                 self.settings.save();
                             }
@@ -1411,30 +1654,26 @@ impl StrataApp {
 
                         ui.separator();
 
-                        if ui.small_button("+ File").clicked() {
-                            self.modal = Some(Modal::NewFile("notes.txt".into()));
+                        if self.scope == BrowseScope::Folder && !self.settings.read_only_mode {
+                            if ui.small_button("+ File").clicked() {
+                                self.modal = Some(Modal::NewFile("notes.txt".into()));
+                            }
+                            if ui.small_button("+ Folder").clicked() {
+                                self.modal = Some(Modal::NewFolder("New Folder".into()));
+                            }
                         }
-                        if ui
-                            .small_button("+ Folder")
-                            .on_hover_text("New Folder (Ctrl+Shift+N)")
-                            .clicked()
-                        {
-                            self.modal = Some(Modal::NewFolder("New Folder".into()));
-                        }
-                        if !self.selected.is_empty() {
+                        if !self.selected.is_empty() && !self.settings.read_only_mode {
                             if ui
                                 .small_button(RichText::new("Transfer…").color(p.accent))
-                                .on_hover_text("Copy or Move selected items to any folder or drive (Ctrl+T)")
                                 .clicked()
                             {
                                 let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
-                                self.open_transfer_modal(TransferOp::Copy, paths);
+                                self.open_transfer_modal(ctx, TransferOp::Copy, paths);
                             }
                         }
                     });
                 });
 
-                // Optional clipboard banner for easy one-click Paste
                 if let Some(clip) = self.clipboard.clone() {
                     ui.add_space(4.0);
                     Frame::new()
@@ -1449,15 +1688,15 @@ impl StrataApp {
                                     ClipboardMode::Cut => "ready to move",
                                 };
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{} item(s) {mode_lbl}",
-                                        clip.paths.len()
-                                    ))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(p.text_primary),
+                                    RichText::new(format!("{} item(s) {mode_lbl}", clip.paths.len()))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.text_primary),
                                 );
-                                if ui.small_button("Paste Here (Ctrl+V)").clicked() {
+                                if self.scope == BrowseScope::Folder
+                                    && !self.settings.read_only_mode
+                                    && ui.small_button("Paste Here (Ctrl+V)").clicked()
+                                {
                                     self.paste_clipboard(ctx);
                                 }
                                 if ui.small_button("Clear").clicked() {
@@ -1469,7 +1708,7 @@ impl StrataApp {
             });
     }
 
-    fn ui_breakdown_bar(&mut self, ui: &mut Ui) {
+    fn ui_breakdown_bar(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let p = self.palette;
         ui.horizontal(|ui| {
             let metric_txt = match self.breakdown_metric {
@@ -1477,11 +1716,7 @@ impl StrataApp {
                 BreakdownMetric::Size => "By size",
             };
             if ui
-                .add(
-                    Button::new(RichText::new(metric_txt).size(10.5).color(p.text_muted))
-                        .frame(false),
-                )
-                .on_hover_text("Toggle composition bar between count and disk size")
+                .add(Button::new(RichText::new(metric_txt).size(10.5).color(p.text_muted)).frame(false))
                 .clicked()
             {
                 self.breakdown_metric = match self.breakdown_metric {
@@ -1539,7 +1774,7 @@ impl StrataApp {
                         .clicked()
                     {
                         self.filter.toggle_category(*cat, false);
-                        self.needs_refilter = true;
+                        self.schedule_compute(ctx, 0.0);
                     }
                     x += w;
                 }
@@ -1553,7 +1788,7 @@ impl StrataApp {
         }
         let p = self.palette;
         SidePanel::left("sidebar")
-            .default_width(208.0)
+            .default_width(212.0)
             .width_range(165.0..=290.0)
             .frame(
                 Frame::new()
@@ -1566,7 +1801,23 @@ impl StrataApp {
                     section_heading(ui, "QUICK ACCESS", p);
                     let qa = self.quick_access.clone();
                     for (label, path) in qa {
-                        let active = self.current_dir == path;
+                        let active = self.scope == BrowseScope::Folder && self.current_dir == path;
+                        if sidebar_nav_row(ui, &label, active, p) {
+                            self.navigate_to(ctx, path, true);
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    section_heading(ui, "EVERY CORNER & SYSTEM", p);
+                    if sidebar_nav_row(ui, "All Drives (Every File)", self.scope == BrowseScope::AllDrives, p) {
+                        self.open_all_drives(ctx);
+                    }
+                    if sidebar_nav_row(ui, "Recycle Bin (All Drives)", self.scope == BrowseScope::RecycleBin, p) {
+                        self.open_recycle_bin(ctx);
+                    }
+                    let corners = self.system_corners.clone();
+                    for (label, path) in corners {
+                        let active = self.scope == BrowseScope::Folder && self.current_dir == path;
                         if sidebar_nav_row(ui, &label, active, p) {
                             self.navigate_to(ctx, path, true);
                         }
@@ -1581,7 +1832,10 @@ impl StrataApp {
                                 .file_name()
                                 .map(|s| s.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| pin.to_string_lossy().into_owned());
-                            let resp = ui.selectable_label(self.current_dir == pin, label);
+                            let resp = ui.selectable_label(
+                                self.scope == BrowseScope::Folder && self.current_dir == pin,
+                                label,
+                            );
                             if resp.clicked() {
                                 self.navigate_to(ctx, pin.clone(), true);
                             }
@@ -1601,7 +1855,7 @@ impl StrataApp {
                     }
                     let drives = self.drives.clone();
                     for d in drives {
-                        let active = self.current_dir == d.path;
+                        let active = self.scope == BrowseScope::Folder && self.current_dir == d.path;
                         let r = Frame::new()
                             .fill(if active { p.accent_soft } else { Color32::TRANSPARENT })
                             .corner_radius(CornerRadius::same(5))
@@ -1690,7 +1944,7 @@ impl StrataApp {
                         });
                         if resp.inner.clicked() {
                             self.filter.safety = if active { SafetyFilter::All } else { sf };
-                            self.needs_refilter = true;
+                            self.schedule_compute(ctx, 0.0);
                         }
                     }
                 });
@@ -1715,18 +1969,17 @@ impl StrataApp {
                 ScrollArea::vertical().show(ui, |ui| {
                     if self.selected.is_empty() {
                         ui.add_space(10.0);
-                        section_heading(ui, "FOLDER SUMMARY", p);
-                        let folder_name = self
-                            .current_dir
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| self.current_dir.to_string_lossy().into_owned());
-                        ui.label(RichText::new(folder_name).size(15.5).strong());
-                        ui.label(
-                            RichText::new(self.current_dir.to_string_lossy())
-                                .size(10.5)
-                                .color(p.text_muted),
-                        );
+                        section_heading(ui, "SUMMARY", p);
+                        let heading = match self.scope {
+                            BrowseScope::AllDrives => "All Drives".to_string(),
+                            BrowseScope::RecycleBin => "Recycle Bin".to_string(),
+                            BrowseScope::Folder => self
+                                .current_dir
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| self.current_dir.to_string_lossy().into_owned()),
+                        };
+                        ui.label(RichText::new(heading).size(15.5).strong());
                         ui.add_space(8.0);
                         meta_kv(ui, "Items", &format_count(self.entries.len()), p);
                         meta_kv(ui, "Showing", &format_count(self.filtered_indices.len()), p);
@@ -1735,21 +1988,25 @@ impl StrataApp {
                         meta_kv_color(ui, "Non-Imp", &format!("{}", self.safety_counts.non_important), p.muted_tag, p);
                         meta_kv_color(ui, "Risky", &format!("{}", self.safety_counts.risky), p.danger, p);
                         meta_kv_color(ui, "System", &format!("{}", self.safety_counts.system), p.system, p);
-
-                        ui.add_space(10.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let pinned = self.settings.pinned.contains(&self.current_dir);
-                            if ui.button(if pinned { "Unpin" } else { "Pin Folder" }).clicked() {
-                                let d = self.current_dir.clone();
-                                self.toggle_pin(&d);
-                            }
-                            if ui.button("Terminal").clicked() {
-                                open_terminal_here(&self.current_dir);
-                            }
-                            if ui.button("Explorer").clicked() {
-                                reveal_in_explorer(&self.current_dir);
-                            }
-                        });
+                        if self.skipped_dirs > 0 {
+                            meta_kv(ui, "Protected", &format!("{} skipped", self.skipped_dirs), p);
+                        }
+                        if self.scope == BrowseScope::Folder {
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let pinned = self.settings.pinned.contains(&self.current_dir);
+                                if ui.button(if pinned { "Unpin" } else { "Pin Folder" }).clicked() {
+                                    let d = self.current_dir.clone();
+                                    self.toggle_pin(&d);
+                                }
+                                if ui.button("Terminal").clicked() {
+                                    open_terminal_here(&self.current_dir);
+                                }
+                                if ui.button("Explorer").clicked() {
+                                    reveal_in_explorer(&self.current_dir);
+                                }
+                            });
+                        }
                         return;
                     }
 
@@ -1772,21 +2029,21 @@ impl StrataApp {
                                     paths: self.selected.iter().cloned().collect(),
                                 });
                             }
-                            if ui.button("Cut").clicked() {
-                                self.clipboard = Some(FileClipboard {
-                                    mode: ClipboardMode::Cut,
-                                    paths: self.selected.iter().cloned().collect(),
-                                });
-                            }
-                            if ui.button("Transfer…").clicked() {
-                                let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
-                                self.open_transfer_modal(TransferOp::Copy, paths);
-                            }
-                            if ui.button(RichText::new("Delete").color(p.danger)).clicked() {
-                                self.modal = Some(Modal::ConfirmDelete {
-                                    paths: self.selected.iter().cloned().collect(),
-                                    permanent: false,
-                                });
+                            if !self.settings.read_only_mode {
+                                if ui.button("Cut").clicked() {
+                                    self.clipboard = Some(FileClipboard {
+                                        mode: ClipboardMode::Cut,
+                                        paths: self.selected.iter().cloned().collect(),
+                                    });
+                                }
+                                if ui.button("Transfer…").clicked() {
+                                    let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
+                                    self.open_transfer_modal(ctx, TransferOp::Copy, paths);
+                                }
+                                if ui.button(RichText::new("Delete").color(p.danger)).clicked() {
+                                    let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
+                                    self.request_delete(ctx, paths, false);
+                                }
                             }
                         });
                         return;
@@ -1833,11 +2090,18 @@ impl StrataApp {
 
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Open").clicked() {
+                        if entry.restore_target.is_some() {
+                            if ui
+                                .button(RichText::new("Restore").color(p.ok))
+                                .clicked()
+                            {
+                                self.restore_from_recycle(ctx, &entry);
+                            }
+                        } else if ui.button("Open").clicked() {
                             self.activate_entry(ctx, &entry.path);
                         }
                         if ui.button("Transfer…").clicked() {
-                            self.open_transfer_modal(TransferOp::Copy, vec![entry.path.clone()]);
+                            self.open_transfer_modal(ctx, TransferOp::Copy, vec![entry.path.clone()]);
                         }
                         if ui.button("Explorer").clicked() {
                             reveal_in_explorer(&entry.path);
@@ -1847,10 +2111,10 @@ impl StrataApp {
                             self.toast(ctx, "Path copied".into(), false);
                         }
                         if ui.button("Related").clicked() {
-                            self.set_related_from_entry(&entry, true);
+                            self.set_related_from_entry(ctx, &entry, true);
                         }
                         if ui.button("Non-Related").clicked() {
-                            self.set_related_from_entry(&entry, false);
+                            self.set_related_from_entry(ctx, &entry, false);
                         }
                         if entry.is_dir && ui.button("Calc Size").clicked() {
                             let ctx_c = ctx.clone();
@@ -1866,7 +2130,6 @@ impl StrataApp {
                     ui.separator();
                     ui.add_space(4.0);
 
-                    // Preview section
                     if self.preview.preview_loading {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -1974,6 +2237,9 @@ impl StrataApp {
                     meta_kv(ui, "Category", entry.category.long_label(), p);
                     meta_kv(ui, "Format", &entry.description, p);
                     meta_kv(ui, "MIME", &entry.mime, p);
+                    if let Some(ref orig) = entry.restore_target {
+                        meta_kv(ui, "Origin", &orig.to_string_lossy(), p);
+                    }
                     if let Some(ref ml) = entry.magic_label {
                         meta_kv(ui, "Signature", ml, p);
                     }
@@ -2001,6 +2267,9 @@ impl StrataApp {
                     if entry.attrs.archive {
                         flags.push("Archive");
                     }
+                    if entry.attrs.reparse_point {
+                        flags.push("Link/Junction");
+                    }
                     if !flags.is_empty() {
                         meta_kv(ui, "Attributes", &flags.join(", "), p);
                     }
@@ -2027,13 +2296,17 @@ impl StrataApp {
 
                 if self.filtered_indices.is_empty() {
                     ui.centered_and_justified(|ui| {
-                        if self.scanning {
+                        if self.scanning || self.compute_pending {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label("Loading folder...");
+                                ui.label("Loading files safely in background...");
                             });
                         } else if self.entries.is_empty() {
-                            ui.label(RichText::new("This folder is empty.").size(13.5).color(p.text_muted));
+                            let empty_msg = match self.scope {
+                                BrowseScope::RecycleBin => "Recycle Bin is empty (or protected SIDs were skipped).",
+                                _ => "This folder is empty.",
+                            };
+                            ui.label(RichText::new(empty_msg).size(13.5).color(p.text_muted));
                         } else {
                             ui.vertical_centered(|ui| {
                                 ui.label(
@@ -2044,7 +2317,7 @@ impl StrataApp {
                                 ui.add_space(6.0);
                                 if ui.button("Clear all filters").clicked() {
                                     self.filter.clear();
-                                    self.needs_refilter = true;
+                                    self.schedule_compute(ctx, 0.0);
                                 }
                             });
                         }
@@ -2062,7 +2335,7 @@ impl StrataApp {
 
     fn ui_details_table(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let p = self.palette;
-        let show_folder_col = self.recursive;
+        let show_folder_col = self.recursive || self.scope != BrowseScope::Folder;
         let row_height = 25.0;
         let row_count = self.filtered_indices.len();
 
@@ -2075,20 +2348,19 @@ impl StrataApp {
             .striped(true)
             .resizable(true)
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::remainder().at_least(210.0).clip(true)) // Name
-            .column(Column::initial(84.0).at_least(68.0).clip(true)) // Status
-            .column(Column::initial(82.0).at_least(62.0).clip(true)) // Type
-            .column(Column::initial(58.0).at_least(44.0).clip(true)) // Ext
-            .column(Column::initial(150.0).at_least(90.0).clip(true)) // Format
-            .column(Column::initial(86.0).at_least(64.0).clip(true)) // Size
-            .column(Column::initial(132.0).at_least(96.0).clip(true)); // Modified
+            .column(Column::remainder().at_least(200.0).clip(true))
+            .column(Column::initial(84.0).at_least(68.0).clip(true))
+            .column(Column::initial(80.0).at_least(60.0).clip(true))
+            .column(Column::initial(56.0).at_least(42.0).clip(true))
+            .column(Column::initial(150.0).at_least(86.0).clip(true))
+            .column(Column::initial(86.0).at_least(62.0).clip(true))
+            .column(Column::initial(132.0).at_least(96.0).clip(true));
 
         if show_folder_col {
-            builder = builder.column(Column::initial(150.0).at_least(90.0).clip(true));
+            builder = builder.column(Column::initial(160.0).at_least(90.0).clip(true));
         }
 
         let shift_held = ctx.input(|i| i.modifiers.shift);
-        // Zero-copy borrow of slices!
         let entries = &self.entries;
         let indices = &self.filtered_indices;
         let selected_set = &self.selected;
@@ -2105,8 +2377,8 @@ impl StrataApp {
                         (SortColumn::Extension, "Ext"),
                         (SortColumn::Category, "Format"),
                         (SortColumn::Size, "Size"),
-                        (SortColumn::Modified, "Modified"),
-                        (SortColumn::Path, "Folder"),
+                        (SortColumn::Modified, if self.scope == BrowseScope::RecycleBin { "Deleted" } else { "Modified" }),
+                        (SortColumn::Path, if self.scope == BrowseScope::RecycleBin { "Original Folder" } else { "Folder" }),
                     ]
                 } else {
                     vec![
@@ -2125,11 +2397,7 @@ impl StrataApp {
                         let arrow = if show_arrow && cur_sort.primary == col {
                             if cur_sort.primary_asc { " ▲" } else { " ▼" }
                         } else if show_arrow && cur_sort.secondary.map(|s| s.0) == Some(col) {
-                            if cur_sort.secondary.unwrap().1 {
-                                " ·▲"
-                            } else {
-                                " ·▼"
-                            }
+                            if cur_sort.secondary.unwrap().1 { " ·▲" } else { " ·▼" }
                         } else {
                             ""
                         };
@@ -2143,7 +2411,6 @@ impl StrataApp {
                                 )
                                 .frame(false),
                             )
-                            .on_hover_text("Click to sort · Shift+Click for secondary sort")
                             .clicked()
                         {
                             sort_click = Some((col, shift_held));
@@ -2158,13 +2425,12 @@ impl StrataApp {
                     let cat_col = category_color(entry.category, p.dark);
                     let tag_col = p.safety_color(entry.safety.primary);
 
-                    // Col 0: Icon + Name
                     row.col(|ui| {
                         let (icon_rect, _) =
                             ui.allocate_exact_size(Vec2::new(15.0, 15.0), Sense::hover());
                         paint_category_icon(ui.painter(), icon_rect, entry.category, p.dark);
                         let name_col = if entry.attrs.hidden {
-                            p.text_muted
+                            p.text_secondary
                         } else {
                             p.text_primary
                         };
@@ -2185,18 +2451,15 @@ impl StrataApp {
                         }
                     });
 
-                    // Col 1: Status badge (Important / Non-Imp / Risky / System / Standard)
                     row.col(|ui| {
-                        let resp = badge_resp(ui, entry.safety.primary.label(), tag_col);
-                        resp.on_hover_text(&entry.safety.reason);
+                        badge_resp(ui, entry.safety.primary.label(), tag_col)
+                            .on_hover_text(&entry.safety.reason);
                     });
 
-                    // Col 2: Category Badge
                     row.col(|ui| {
                         badge(ui, entry.category.label(), cat_col);
                     });
 
-                    // Col 3: Ext
                     row.col(|ui| {
                         if !entry.ext.is_empty() {
                             ui.label(
@@ -2208,7 +2471,6 @@ impl StrataApp {
                         }
                     });
 
-                    // Col 4: Format description
                     row.col(|ui| {
                         ui.add(
                             egui::Label::new(
@@ -2220,7 +2482,6 @@ impl StrataApp {
                         );
                     });
 
-                    // Col 5: Size
                     row.col(|ui| {
                         let txt = entry
                             .display_size()
@@ -2234,7 +2495,6 @@ impl StrataApp {
                         );
                     });
 
-                    // Col 6: Modified
                     row.col(|ui| {
                         ui.label(
                             RichText::new(format_datetime(entry.modified))
@@ -2262,7 +2522,7 @@ impl StrataApp {
         if let Some((col, multi)) = sort_click {
             self.settings.sort.toggle_column(col, multi);
             self.settings.save();
-            self.needs_refilter = true;
+            self.schedule_compute(ctx, 0.0);
         }
         if let Some((path, ctrl, shift)) = click_action {
             self.select_entry(ctx, &path, ctrl, shift);
@@ -2438,7 +2698,6 @@ impl StrataApp {
                             );
                         }
 
-                        // Top-left status dot for Important/Risky/System
                         if entry.safety.primary != SafetyTag::Standard {
                             ui.painter().circle_filled(
                                 egui::pos2(rect.left() + 10.0, rect.top() + 10.0),
@@ -2581,10 +2840,16 @@ impl StrataApp {
                     if self.scanning {
                         ui.spinner();
                         ui.label(
-                            RichText::new(format!("Loading... {} items", format_count(self.entries.len())))
-                                .size(11.0)
-                                .color(p.accent),
+                            RichText::new(format!(
+                                "Scanning... {} items",
+                                format_count(self.entries.len())
+                            ))
+                            .size(11.0)
+                            .color(p.accent),
                         );
+                    } else if self.compute_pending {
+                        ui.spinner();
+                        ui.label(RichText::new("Sorting...").size(11.0).color(p.accent));
                     } else {
                         let shown = format_count(self.filtered_indices.len());
                         let total = format_count(self.entries.len());
@@ -2592,9 +2857,14 @@ impl StrataApp {
                             .scan_elapsed_ms
                             .map(|m| format!(" · {m} ms"))
                             .unwrap_or_default();
+                        let skip_txt = if self.skipped_dirs > 0 {
+                            format!(" · {} protected skipped", self.skipped_dirs)
+                        } else {
+                            String::new()
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "{shown} / {total} items · {}{ms}",
+                                "{shown} / {total} items · {}{ms}{skip_txt}",
                                 format_size(self.total_visible_bytes)
                             ))
                             .size(11.0)
@@ -2632,7 +2902,7 @@ impl StrataApp {
                             self.modal = Some(Modal::Help);
                         }
                         ui.label(
-                            RichText::new(format!("{} formats + WinReg + Magic", known_extension_count()))
+                            RichText::new(format!("{} formats + WinReg + Safe Guard", known_extension_count()))
                                 .size(10.5)
                                 .color(p.text_muted),
                         );
@@ -2644,9 +2914,20 @@ impl StrataApp {
     fn execute_context_cmd(&mut self, ctx: &egui::Context, cmd: ContextCmd) {
         match cmd {
             ContextCmd::Open(p) => self.activate_entry(ctx, &p),
+            ContextCmd::Restore(p) => {
+                if let Some(&idx) = self.entry_index_by_path.get(&p) {
+                    let e = self.entries[idx].clone();
+                    self.restore_from_recycle(ctx, &e);
+                }
+            }
             ContextCmd::Reveal(p) => reveal_in_explorer(&p),
             ContextCmd::Terminal(p) => {
-                let dir = if p.is_dir() {
+                let is_dir = self
+                    .entry_index_by_path
+                    .get(&p)
+                    .map(|&i| self.entries[i].is_dir)
+                    .unwrap_or(false);
+                let dir = if is_dir {
                     p
                 } else {
                     p.parent().unwrap_or(&self.current_dir).to_path_buf()
@@ -2672,36 +2953,37 @@ impl StrataApp {
                 });
             }
             ContextCmd::CutFile(p) => {
-                let paths = self.selected_or_single(p);
-                self.toast(ctx, format!("Cut {} item(s)", paths.len()), false);
-                self.clipboard = Some(FileClipboard {
-                    mode: ClipboardMode::Cut,
-                    paths,
-                });
+                if !self.guard_read_only(ctx) {
+                    let paths = self.selected_or_single(p);
+                    self.toast(ctx, format!("Cut {} item(s)", paths.len()), false);
+                    self.clipboard = Some(FileClipboard {
+                        mode: ClipboardMode::Cut,
+                        paths,
+                    });
+                }
             }
             ContextCmd::Transfer(p, op) => {
                 let paths = self.selected_or_single(p);
-                self.open_transfer_modal(op, paths);
+                self.open_transfer_modal(ctx, op, paths);
             }
             ContextCmd::ShowRelated(p, show_rel) => {
                 if let Some(&idx) = self.entry_index_by_path.get(&p) {
                     let e = self.entries[idx].clone();
-                    self.set_related_from_entry(&e, show_rel);
+                    self.set_related_from_entry(ctx, &e, show_rel);
                 }
             }
             ContextCmd::Rename(p) => {
-                let name = p
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.modal = Some(Modal::Rename { path: p, name });
+                if !self.guard_read_only(ctx) {
+                    let name = p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.modal = Some(Modal::Rename { path: p, name });
+                }
             }
             ContextCmd::Delete(p) => {
                 let paths = self.selected_or_single(p);
-                self.modal = Some(Modal::ConfirmDelete {
-                    paths,
-                    permanent: false,
-                });
+                self.request_delete(ctx, paths, false);
             }
             ContextCmd::CalcSize(p) => {
                 let ctx_c = ctx.clone();
@@ -2727,6 +3009,53 @@ impl StrataApp {
         let mut keep_open = true;
 
         match &mut modal {
+            Modal::ConfirmRiskyOpen {
+                path,
+                name,
+                reason,
+                magic,
+            } => {
+                egui::Window::new("Safe Guard — Risky File Warning")
+                    .collapsible(false)
+                    .resizable(false)
+                    .default_width(440.0)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .order(Order::Foreground)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new("This file is flagged as potentially risky.")
+                                .size(13.5)
+                                .strong()
+                                .color(p.danger),
+                        );
+                        ui.add_space(6.0);
+                        meta_kv(ui, "File", name, p);
+                        meta_kv(ui, "Reason", reason, p);
+                        if let Some(ref m) = magic {
+                            meta_kv(ui, "Real Header", m, p);
+                        }
+                        meta_kv(ui, "Path", &path.to_string_lossy(), p);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Cancel (Safe)").clicked() {
+                                keep_open = false;
+                            }
+                            if ui.button("Reveal in Explorer").clicked() {
+                                reveal_in_explorer(path);
+                                keep_open = false;
+                            }
+                            if ui
+                                .button(RichText::new("Open Anyway").color(p.danger))
+                                .clicked()
+                            {
+                                if let Err(e) = open_with_default(path) {
+                                    self.toast(ctx, format!("Could not open: {e}"), true);
+                                }
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
             Modal::Transfer { sources, op, dest } => {
                 let mut start_now = None;
                 egui::Window::new("Transfer Files")
@@ -2736,10 +3065,7 @@ impl StrataApp {
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .order(Order::Foreground)
                     .show(ctx, |ui| {
-                        ui.label(
-                            RichText::new(format!("{} item(s) selected", sources.len()))
-                                .strong(),
-                        );
+                        ui.label(RichText::new(format!("{} item(s) selected", sources.len())).strong());
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label("Action:");
@@ -2897,8 +3223,15 @@ impl StrataApp {
                         });
                     });
             }
-            Modal::ConfirmDelete { paths, permanent } => {
-                egui::Window::new(if *permanent {
+            Modal::ConfirmDelete {
+                paths,
+                permanent,
+                has_system,
+                confirmed_system,
+            } => {
+                egui::Window::new(if *has_system {
+                    "Safe Guard — System File Delete Warning"
+                } else if *permanent {
                     "Delete Permanently"
                 } else {
                     "Move to Recycle Bin"
@@ -2916,10 +3249,23 @@ impl StrataApp {
                         },
                         paths.len()
                     ));
+                    if *has_system {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Warning: selection includes protected Windows/system files.")
+                                .size(11.5)
+                                .color(p.danger),
+                        );
+                        ui.checkbox(confirmed_system, "I understand this may affect Windows/apps");
+                    }
                     ui.checkbox(permanent, "Permanent delete (bypass Recycle Bin)");
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button(RichText::new("Delete").color(p.danger)).clicked() {
+                        let allowed = !*has_system || *confirmed_system;
+                        if ui
+                            .add_enabled(allowed, Button::new(RichText::new("Delete").color(p.danger)))
+                            .clicked()
+                        {
                             let res: Result<(), String> = if *permanent {
                                 paths.iter().try_for_each(|pt| {
                                     if pt.is_dir() {
@@ -3025,23 +3371,28 @@ impl StrataApp {
                     });
                 if let Some(c) = filter_cat {
                     self.filter.toggle_category(c, false);
-                    self.needs_refilter = true;
+                    self.schedule_compute(ctx, 0.0);
                     open = false;
                 }
                 if let Some(e) = filter_ext {
                     self.filter.selected_ext = Some(e);
-                    self.needs_refilter = true;
+                    self.schedule_compute(ctx, 0.0);
                     open = false;
                 }
                 keep_open = open;
             }
             Modal::Help => {
                 let mut open = true;
-                egui::Window::new("Strata Explorer — Guide & Shortcuts")
+                egui::Window::new("Strata Explorer v0.3 — Guide & Shortcuts")
                     .open(&mut open)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
+                        ui.label(RichText::new("Built-In Safe System").strong().color(p.ok));
+                        ui.label("• Safe Guard warns before opening Risky files or deleting System files.");
+                        ui.label("• Read-Only mode locks all edits while inspecting Windows or drives.");
+                        ui.label("• All Drives & Recycle Bin scan safely off the UI thread (press Stop or Esc anytime).");
+                        ui.add_space(8.0);
                         ui.label(RichText::new("Search Operators").strong().color(p.accent));
                         ui.monospace("type:pdf,image   tag:important,risky,system,temp");
                         ui.monospace("ext:png,docx     *.mkv     size:>25mb");
@@ -3049,8 +3400,9 @@ impl StrataApp {
                         ui.label(RichText::new("Shortcuts").strong().color(p.accent));
                         for (k, d) in [
                             ("Ctrl+C / X / V", "Async buffered Copy / Cut / Paste"),
-                            ("Ctrl+T", "Open Transfer dialog (Copy/Move to any folder/drive)"),
+                            ("Ctrl+T", "Transfer Files dialog (any folder or drive)"),
                             ("Ctrl+F / Ctrl+L", "Search / Edit path"),
+                            ("Esc", "Stop active scan / Clear selection"),
                             ("Ctrl+Click", "Multi-select files or multiple Type filters"),
                             ("Shift+Click", "Range select / Secondary column sort"),
                             ("Alt+← / → / ↑", "Back / Forward / Up"),
@@ -3098,6 +3450,7 @@ impl eframe::App for StrataApp {
 
 enum ContextCmd {
     Open(PathBuf),
+    Restore(PathBuf),
     Reveal(PathBuf),
     Terminal(PathBuf),
     CopyPath(PathBuf),
@@ -3120,7 +3473,13 @@ fn entry_context_menu(
 ) -> Option<ContextCmd> {
     let mut cmd = None;
     resp.context_menu(|ui| {
-        if ui.button("Open").clicked() {
+        if entry.restore_target.is_some() {
+            if ui.button(RichText::new("Restore to Original Location").color(p.ok)).clicked() {
+                cmd = Some(ContextCmd::Restore(entry.path.clone()));
+                ui.close_menu();
+            }
+            ui.separator();
+        } else if ui.button("Open").clicked() {
             cmd = Some(ContextCmd::Open(entry.path.clone()));
             ui.close_menu();
         }
@@ -3300,9 +3659,12 @@ fn render_group_rows(
     }
     if idxs.len() > cap {
         ui.label(
-            RichText::new(format!("   … {} more items (use Table view to browse all)", format_count(idxs.len() - cap)))
-                .size(10.5)
-                .color(p.text_muted),
+            RichText::new(format!(
+                "   … {} more items (use Table view to browse all)",
+                format_count(idxs.len() - cap)
+            ))
+            .size(10.5)
+            .color(p.text_muted),
         );
     }
     ui.add_space(5.0);

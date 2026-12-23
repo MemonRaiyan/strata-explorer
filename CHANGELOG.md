@@ -2,6 +2,21 @@
 
 All notable changes to **Strata Explorer** are documented here.
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- **Zero-Freeze Background Compute Pipeline**: moved ALL stats aggregation, safety counting, filtering, and sorting off the UI thread with throttled streaming updates, debounced search, and an instant **Stop** button (`Esc`).
+- **All Drives (Every File)** scanner across every mounted drive with NTFS reparse-point / symlink loop skipping and graceful protected-folder counting.
+- **Recycle Bin (All Drives)** pure-Rust parser (`src/recycle.rs`) reading Windows `$I` metadata (Win7 v1 & Win10/11 v2) with original path, deletion date, size, and one-click **Restore**.
+- **System & Hidden Corners** sidebar shortcuts (`Temp Files`, `AppData`, `LocalAppData`, `ProgramData`, `Windows`, `Program Files`) with **All Files** visible by default.
+- **Built-In Safe Guard** (ON by default): confirmation dialogs before opening **Risky** files (executables, scripts, double extensions, magic mismatches) or deleting protected **System** files, plus a **Read-Only** lock mode.
+- **One-Click Windows Installer** (`installer/strata-explorer.iss` → `StrataExplorer-Setup-v0.3.0.exe`, per-user, no admin prompt, Start Menu, optional Desktop shortcut & folder context menu, uninstaller) and updated GitHub Actions release workflow uploading both installer and portable `.exe`.
+
+### Performance
+- Zero-allocation `has_shared_token()` check in `is_related()`.
+- Thumbnail worker capped to 4 concurrent decodes (12 MB file cap, 120-item LRU cache) and smaller 16 KB text previews.
+- Cached `is_dir` / metadata checks eliminate blocking disk calls in UI activation/menu paths.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

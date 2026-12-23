@@ -7,6 +7,7 @@ mod icons;
 mod magic;
 mod model;
 mod preview;
+mod recycle;
 mod scanner;
 mod theme;
 mod transfer;

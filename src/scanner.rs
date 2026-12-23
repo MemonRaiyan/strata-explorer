@@ -1,12 +1,17 @@
 use crate::classifier::{classify_safety, is_related, SafetyTag};
 use crate::file_types::{classify_filename, extract_extension, FileCategory};
 use crate::magic::sniff_file;
-use crate::model::{FileEntry, FilterState, SafetyFilter, SortColumn, SortSpec};
+use crate::model::{
+    CategoryCount, DriveInfo, FileEntry, FilterState, SafetyCounts, SafetyFilter, SortColumn,
+    SortSpec,
+};
+use crate::recycle::scan_recycle_bin;
 use crate::win_api::attrs_from_raw;
 use chrono::{DateTime, Local};
 use jwalk::WalkDir;
 use rayon::prelude::*;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -22,6 +27,7 @@ pub enum ScanEvent {
     Done {
         gen: u64,
         elapsed_ms: u128,
+        skipped_dirs: usize,
         error: Option<String>,
     },
     MagicUpdates {
@@ -35,10 +41,24 @@ pub enum ScanEvent {
     },
 }
 
-/// Spawn a fast non-blocking directory scan (single folder or parallel recursive walk).
+/// Complete precomputed view sent from the background compute worker to the UI thread.
+/// The UI thread NEVER sorts, filters, or aggregates stats directly!
+pub struct ViewSnapshot {
+    pub gen: u64,
+    pub filtered_indices: Vec<usize>,
+    pub cat_stats: HashMap<FileCategory, CategoryCount>,
+    pub safety_counts: SafetyCounts,
+    pub ext_stats: Vec<(String, usize, u64, FileCategory)>,
+    pub mismatch_count: usize,
+    pub total_visible_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Spawn a fast non-blocking single-folder or multi-root recursive scan.
+/// Skips NTFS reparse points / symlink loops and counts protected folders gracefully.
 pub fn spawn_scan(
     gen: u64,
-    root: PathBuf,
+    roots: Vec<PathBuf>,
     recursive: bool,
     deep_magic: bool,
     cancel: Arc<AtomicBool>,
@@ -50,96 +70,127 @@ pub fn spawn_scan(
         let start = Instant::now();
         let mut batch = Vec::with_capacity(512);
         let mut error = None;
+        let mut skipped_dirs = 0usize;
         let mut magic_candidates: Vec<(PathBuf, String, FileCategory)> = Vec::new();
         let mut last_flush = Instant::now();
+        let max_entries = if recursive { 200_000usize } else { 500_000usize };
+        let mut count = 0usize;
 
-        if recursive {
-            let max_entries = 150_000usize;
-            let mut count = 0usize;
-            let walker = WalkDir::new(&root)
-                .skip_hidden(false)
-                .follow_links(false)
-                .process_read_dir(|_depth, _path, _state, children| {
-                    children.retain(|res| res.is_ok());
-                });
-
-            for entry_res in walker {
-                if cancel.load(AtomicOrdering::Relaxed) {
-                    return;
-                }
-                let Ok(dent) = entry_res else {
-                    continue;
-                };
-                if dent.depth == 0 {
-                    continue;
-                }
-                let path = dent.path();
-                let meta = match dent.metadata() {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                let entry = build_entry(path, &root, &meta);
-                if should_sniff_magic(&entry, deep_magic) {
-                    magic_candidates.push((entry.path.clone(), entry.ext.clone(), entry.category));
-                }
-                batch.push(entry);
-                count += 1;
-
-                if batch.len() >= 1000 || last_flush.elapsed().as_millis() >= 55 {
-                    let _ = tx.send(ScanEvent::Batch {
-                        gen,
-                        entries: std::mem::take(&mut batch),
-                    });
-                    repaint();
-                    last_flush = Instant::now();
-                }
-
-                if count >= max_entries {
-                    error = Some(format!(
-                        "Reached recursive display cap ({} items). Narrow your folder for full view.",
-                        format_count(max_entries)
-                    ));
-                    break;
-                }
+        for root in &roots {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return;
             }
-        } else {
-            match fs::read_dir(&root) {
-                Ok(read_dir) => {
-                    for res in read_dir {
-                        if cancel.load(AtomicOrdering::Relaxed) {
-                            return;
+            if recursive {
+                let skipped_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let sc_clone = skipped_counter.clone();
+                let walker = WalkDir::new(root)
+                    .skip_hidden(false)
+                    .follow_links(false)
+                    .process_read_dir(move |_depth, _path, _state, children| {
+                        let before = children.len();
+                        children.retain(|res| {
+                            let Ok(ent) = res else {
+                                return false;
+                            };
+                            // Avoid infinite Windows junction/symlink loops (e.g. Documents and Settings)
+                            if ent.file_type.is_dir() && is_reparse_point_entry(ent) {
+                                return false;
+                            }
+                            true
+                        });
+                        if children.len() < before {
+                            sc_clone.fetch_add(before - children.len(), AtomicOrdering::Relaxed);
                         }
-                        let Ok(dent) = res else {
-                            continue;
-                        };
-                        let path = dent.path();
-                        let Ok(meta) = dent.metadata() else {
-                            continue;
-                        };
-                        let entry = build_entry(path, &root, &meta);
-                        if should_sniff_magic(&entry, deep_magic) {
-                            magic_candidates.push((
-                                entry.path.clone(),
-                                entry.ext.clone(),
-                                entry.category,
-                            ));
-                        }
-                        batch.push(entry);
+                    });
 
-                        // Flush early so folder feels instantaneous even with 50k files!
-                        if batch.len() >= 400 && last_flush.elapsed().as_millis() >= 20 {
-                            let _ = tx.send(ScanEvent::Batch {
-                                gen,
-                                entries: std::mem::take(&mut batch),
-                            });
-                            repaint();
-                            last_flush = Instant::now();
+                for entry_res in walker {
+                    if cancel.load(AtomicOrdering::Relaxed) {
+                        return;
+                    }
+                    let Ok(dent) = entry_res else {
+                        skipped_dirs += 1;
+                        continue;
+                    };
+                    if dent.depth == 0 {
+                        continue;
+                    }
+                    let path = dent.path();
+                    let meta = match dent.metadata() {
+                        Ok(m) => m,
+                        Err(_) => {
+                            skipped_dirs += 1;
+                            continue;
                         }
+                    };
+                    let entry = build_entry(path, root, &meta);
+                    if should_sniff_magic(&entry, deep_magic) {
+                        magic_candidates.push((entry.path.clone(), entry.ext.clone(), entry.category));
+                    }
+                    batch.push(entry);
+                    count += 1;
+
+                    if batch.len() >= 1500 || last_flush.elapsed().as_millis() >= 110 {
+                        let _ = tx.send(ScanEvent::Batch {
+                            gen,
+                            entries: std::mem::take(&mut batch),
+                        });
+                        repaint();
+                        last_flush = Instant::now();
+                    }
+
+                    if count >= max_entries {
+                        error = Some(format!(
+                            "Safe cap reached ({} items). Filter or narrow your folder for faster browsing.",
+                            format_count(max_entries)
+                        ));
+                        break;
                     }
                 }
-                Err(e) => {
-                    error = Some(format!("Cannot open folder: {e}"));
+                skipped_dirs += skipped_counter.load(AtomicOrdering::Relaxed);
+            } else {
+                match fs::read_dir(root) {
+                    Ok(read_dir) => {
+                        for res in read_dir {
+                            if cancel.load(AtomicOrdering::Relaxed) {
+                                return;
+                            }
+                            let Ok(dent) = res else {
+                                skipped_dirs += 1;
+                                continue;
+                            };
+                            let path = dent.path();
+                            let Ok(meta) = dent.metadata() else {
+                                skipped_dirs += 1;
+                                continue;
+                            };
+                            let entry = build_entry(path, root, &meta);
+                            if should_sniff_magic(&entry, deep_magic) {
+                                magic_candidates.push((
+                                    entry.path.clone(),
+                                    entry.ext.clone(),
+                                    entry.category,
+                                ));
+                            }
+                            batch.push(entry);
+                            count += 1;
+
+                            if batch.len() >= 800 || last_flush.elapsed().as_millis() >= 45 {
+                                let _ = tx.send(ScanEvent::Batch {
+                                    gen,
+                                    entries: std::mem::take(&mut batch),
+                                });
+                                repaint();
+                                last_flush = Instant::now();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        error = Some(format!("Cannot access folder (protected or offline): {e}"));
+                    }
                 }
+            }
+            if count >= max_entries {
+                break;
             }
         }
 
@@ -151,13 +202,14 @@ pub fn spawn_scan(
         let _ = tx.send(ScanEvent::Done {
             gen,
             elapsed_ms: start.elapsed().as_millis(),
+            skipped_dirs,
             error,
         });
         repaint();
 
         // Background magic-byte sniffing (kept light by default for instant speed)
         if !magic_candidates.is_empty() && !cancel.load(AtomicOrdering::Relaxed) {
-            let limit = if deep_magic { 20_000 } else { 400 };
+            let limit = if deep_magic { 20_000 } else { 300 };
             let slice = &magic_candidates[..magic_candidates.len().min(limit)];
             let updates: Vec<(PathBuf, FileCategory, String, String, bool)> = slice
                 .par_iter()
@@ -184,6 +236,134 @@ pub fn spawn_scan(
     });
 }
 
+/// Spawn a non-blocking Recycle Bin scan across every mounted drive.
+pub fn spawn_recycle_scan(
+    gen: u64,
+    drives: Vec<DriveInfo>,
+    tx: Sender<ScanEvent>,
+    repaint: impl Fn() + Send + Sync + 'static,
+) {
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let (entries, skipped_dirs) = scan_recycle_bin(&drives);
+        if !entries.is_empty() {
+            let _ = tx.send(ScanEvent::Batch { gen, entries });
+            repaint();
+        }
+        let _ = tx.send(ScanEvent::Done {
+            gen,
+            elapsed_ms: start.elapsed().as_millis(),
+            skipped_dirs,
+            error: None,
+        });
+        repaint();
+    });
+}
+
+/// Compute stats + filter + sort completely OFF the UI thread so scrolling/clicking NEVER freezes!
+pub fn spawn_view_compute(
+    gen: u64,
+    entries: Arc<Vec<FileEntry>>,
+    filter: FilterState,
+    sort: SortSpec,
+    tx: Sender<ViewSnapshot>,
+    repaint: impl Fn() + Send + Sync + 'static,
+) {
+    std::thread::spawn(move || {
+        let mut stats: HashMap<FileCategory, CategoryCount> = HashMap::new();
+        let mut ext_map: HashMap<String, (usize, u64, FileCategory)> = HashMap::new();
+        let mut sc = SafetyCounts::default();
+        let mut mismatches = 0usize;
+        let mut total_bytes = 0u64;
+
+        let rel_ref = filter.related_ref.as_ref();
+        let rel_mode = filter.related_mode;
+
+        for e in entries.iter() {
+            if !filter.show_hidden && (e.attrs.hidden || e.attrs.system) {
+                continue;
+            }
+            let st = stats.entry(e.category).or_default();
+            st.count += 1;
+            if !e.is_dir {
+                st.bytes = st.bytes.saturating_add(e.size);
+                total_bytes = total_bytes.saturating_add(e.size);
+                let key = if e.ext.is_empty() {
+                    "(no ext)".to_string()
+                } else {
+                    e.ext.clone()
+                };
+                let es = ext_map.entry(key).or_insert((0, 0, e.category));
+                es.0 += 1;
+                es.1 = es.1.saturating_add(e.size);
+            }
+            if e.safety.is_important {
+                sc.important += 1;
+            }
+            if e.safety.primary == SafetyTag::Standard {
+                sc.standard += 1;
+            }
+            if e.safety.is_non_important {
+                sc.non_important += 1;
+            }
+            if e.safety.is_risky {
+                sc.risky += 1;
+            }
+            if e.safety.is_system {
+                sc.system += 1;
+            }
+            if let Some(r) = rel_ref {
+                if is_related(r, &e.name_lower, &e.ext, e.category, rel_mode) {
+                    sc.related += 1;
+                } else {
+                    sc.non_related += 1;
+                }
+            }
+            if e.magic_mismatch {
+                mismatches += 1;
+            }
+        }
+
+        let mut ext_stats: Vec<(String, usize, u64, FileCategory)> = ext_map
+            .into_iter()
+            .map(|(k, (c, b, cat))| (k, c, b, cat))
+            .collect();
+        ext_stats.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let filtered_indices = filter_and_sort(&entries, &filter, &sort);
+        let total_visible_bytes = filtered_indices
+            .iter()
+            .map(|&i| entries[i].effective_size())
+            .sum();
+
+        let _ = tx.send(ViewSnapshot {
+            gen,
+            filtered_indices,
+            cat_stats: stats,
+            safety_counts: sc,
+            ext_stats,
+            mismatch_count: mismatches,
+            total_visible_bytes,
+            total_bytes,
+        });
+        repaint();
+    });
+}
+
+#[cfg(windows)]
+fn is_reparse_point_entry(ent: &jwalk::DirEntry<((), ())>) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    if let Ok(m) = ent.metadata() {
+        return (m.file_attributes() & 0x400) != 0;
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point_entry(_ent: &jwalk::DirEntry<((), ())>) -> bool {
+    false
+}
+
 fn should_sniff_magic(entry: &FileEntry, deep_magic: bool) -> bool {
     if entry.is_dir || entry.size == 0 {
         return false;
@@ -191,7 +371,6 @@ fn should_sniff_magic(entry: &FileEntry, deep_magic: bool) -> bool {
     if deep_magic {
         return true;
     }
-    // Lightweight mode: only inspect extensionless, unknown, or risky temp files
     entry.ext.is_empty()
         || entry.category == FileCategory::Other
         || matches!(entry.ext.as_str(), "tmp" | "temp" | "dat" | "bin" | "part")
@@ -263,10 +442,11 @@ fn build_entry(path: PathBuf, root: &Path, meta: &fs::Metadata) -> FileEntry {
         magic_mismatch: false,
         attrs,
         safety,
+        restore_target: None,
     }
 }
 
-/// Calculate recursive size of a folder on a background thread.
+/// Calculate recursive size of a folder safely on a background thread.
 pub fn spawn_folder_size(
     path: PathBuf,
     tx: Sender<ScanEvent>,
@@ -275,7 +455,17 @@ pub fn spawn_folder_size(
     std::thread::spawn(move || {
         let mut total_bytes = 0u64;
         let mut items = 0usize;
-        for entry in WalkDir::new(&path).skip_hidden(false).follow_links(false) {
+        for entry in WalkDir::new(&path)
+            .skip_hidden(false)
+            .follow_links(false)
+            .process_read_dir(|_depth, _p, _s, children| {
+                children.retain(|r| {
+                    r.as_ref()
+                        .map(|e| !(e.file_type.is_dir() && is_reparse_point_entry(e)))
+                        .unwrap_or(false)
+                });
+            })
+        {
             let Ok(dent) = entry else {
                 continue;
             };
@@ -328,7 +518,9 @@ fn parse_query(raw: &str) -> ParsedQuery {
             for part in rest.split(',') {
                 match part {
                     "important" | "imp" => q.tags.push(SafetyTag::Important),
-                    "nonimportant" | "non-imp" | "temp" | "junk" => q.tags.push(SafetyTag::NonImportant),
+                    "nonimportant" | "non-imp" | "temp" | "junk" => {
+                        q.tags.push(SafetyTag::NonImportant)
+                    }
                     "risky" | "risk" | "danger" => q.tags.push(SafetyTag::Risky),
                     "system" | "sys" => q.tags.push(SafetyTag::System),
                     "standard" | "normal" => q.tags.push(SafetyTag::Standard),
@@ -368,7 +560,6 @@ pub fn parse_size_literal(s: &str) -> Option<u64> {
     Some((num * mult) as u64)
 }
 
-/// Filter & sort indices into `entries` in parallel for instant response on large folders.
 pub fn filter_and_sort(entries: &[FileEntry], filter: &FilterState, sort: &SortSpec) -> Vec<usize> {
     let now = SystemTime::now();
     let query = parse_query(&filter.search);
@@ -523,7 +714,6 @@ fn compare_by_column(a: &FileEntry, b: &FileEntry, col: SortColumn) -> Ordering 
     }
 }
 
-/// Fast natural alphanumeric comparison so `item2.jpg` sorts before `item10.jpg`.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -577,8 +767,6 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     ab.len().cmp(&bb.len())
 }
 
-// ── File Helpers ────────────────────────────────────────────────────────────
-
 pub fn unique_dest_path(dir: &Path, name: &str) -> PathBuf {
     let candidate = dir.join(name);
     if !candidate.exists() {
@@ -602,8 +790,6 @@ pub fn unique_dest_path(dir: &Path, name: &str) -> PathBuf {
     }
     candidate
 }
-
-// ── Formatting Helpers ──────────────────────────────────────────────────────
 
 pub fn format_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;

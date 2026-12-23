@@ -60,8 +60,8 @@ pub struct PreviewManager {
 }
 
 impl PreviewManager {
-    const MAX_CACHED_THUMBS: usize = 240;
-    const MAX_IN_FLIGHT: usize = 16;
+    const MAX_CACHED_THUMBS: usize = 120;
+    const MAX_IN_FLIGHT: usize = 4;
 
     pub fn new() -> Self {
         let (thumb_tx, thumb_rx) = channel();
@@ -189,9 +189,9 @@ impl PreviewManager {
 }
 
 fn decode_image_scaled(path: &Path, max_dim: u32) -> Option<(ColorImage, u32, u32)> {
-    // Avoid freezing on huge multi-hundred-MB TIFFs in thumbnails
+    // Keep RAM and CPU light by skipping giant images in live thumbnails
     let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > 64 * 1024 * 1024 {
+    if meta.len() > 12 * 1024 * 1024 {
         return None;
     }
     let img = image::open(path).ok()?;
@@ -255,9 +255,9 @@ fn load_preview(
     };
 
     let max_read = if category.is_text_previewable() || ext == "svg" || ext == "srt" || ext == "vtt" {
-        32 * 1024
+        16 * 1024
     } else {
-        4096
+        2048
     };
     let mut buf = vec![0u8; max_read];
     let n = match file.read(&mut buf) {
