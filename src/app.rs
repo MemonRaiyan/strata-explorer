@@ -97,8 +97,8 @@ pub struct StrataApp {
     drives_tx: Sender<Vec<DriveInfo>>,
     drives_rx: Receiver<Vec<DriveInfo>>,
 
-    // Entries & async compute pipeline (UI thread NEVER sorts/filters!)
-    entries: Vec<FileEntry>,
+    // Entries & single-flight async compute pipeline (UI thread NEVER sorts/filters!)
+    entries: Vec<Arc<FileEntry>>,
     filtered_indices: Vec<usize>,
     entry_index_by_path: HashMap<PathBuf, usize>,
     cat_stats: HashMap<FileCategory, CategoryCount>,
@@ -112,7 +112,8 @@ pub struct StrataApp {
     compute_gen: u64,
     compute_tx: Sender<ViewSnapshot>,
     compute_rx: Receiver<ViewSnapshot>,
-    compute_pending: bool,
+    compute_in_flight: bool,
+    compute_dirty: bool,
     compute_scheduled_at: Option<f64>,
     last_compute_sent_at: f64,
 
@@ -198,7 +199,8 @@ impl StrataApp {
             compute_gen: 0,
             compute_tx,
             compute_rx,
-            compute_pending: false,
+            compute_in_flight: false,
+            compute_dirty: false,
             compute_scheduled_at: None,
             last_compute_sent_at: -10.0,
             scan_gen: 0,
@@ -249,6 +251,7 @@ impl StrataApp {
     }
 
     fn schedule_compute(&mut self, ctx: &egui::Context, delay_secs: f64) {
+        self.compute_dirty = true;
         let now = ctx.input(|i| i.time);
         let due = now + delay_secs;
         self.compute_scheduled_at = Some(match self.compute_scheduled_at {
@@ -258,19 +261,26 @@ impl StrataApp {
         ctx.request_repaint_after(std::time::Duration::from_millis((delay_secs * 1000.0) as u64 + 10));
     }
 
+    /// Strict single-flight dispatch: NEVER spawns overlapping compute threads or piles up RAM!
     fn dispatch_compute_now(&mut self, ctx: &egui::Context) {
+        if self.compute_in_flight {
+            self.compute_dirty = true;
+            return;
+        }
         self.compute_scheduled_at = None;
+        self.compute_dirty = false;
         self.compute_gen += 1;
         let gen = self.compute_gen;
-        self.compute_pending = true;
+        self.compute_in_flight = true;
         self.last_compute_sent_at = ctx.input(|i| i.time);
 
-        let arc_entries = Arc::new(self.entries.clone());
+        // Cheap 8-byte Arc pointer snapshot (0.8 MB for 100,000 files instead of 70 MB clone!)
+        let snapshot: Vec<Arc<FileEntry>> = self.entries.iter().cloned().collect();
         let filter = self.filter.clone();
         let sort = self.settings.sort;
         let tx = self.compute_tx.clone();
         let ctx_c = ctx.clone();
-        spawn_view_compute(gen, arc_entries, filter, sort, tx, move || {
+        spawn_view_compute(gen, snapshot, filter, sort, tx, move || {
             ctx_c.request_repaint()
         });
     }
@@ -287,7 +297,8 @@ impl StrataApp {
         self.total_visible_bytes = 0;
         self.skipped_dirs = 0;
         self.compute_gen += 1;
-        self.compute_pending = false;
+        self.compute_in_flight = false;
+        self.compute_dirty = false;
         self.compute_scheduled_at = None;
         self.scan_elapsed_ms = None;
         self.scan_error = None;
@@ -568,7 +579,7 @@ impl StrataApp {
                 ScanEvent::MagicUpdates { gen, updates } if gen == self.scan_gen => {
                     for (path, cat, label, mime, mismatch) in updates {
                         if let Some(&idx) = self.entry_index_by_path.get(&path) {
-                            let e = &mut self.entries[idx];
+                            let e = Arc::make_mut(&mut self.entries[idx]);
                             e.magic_label = Some(label.clone());
                             e.magic_mismatch = mismatch;
                             if e.ext.is_empty()
@@ -596,7 +607,7 @@ impl StrataApp {
                 }
                 ScanEvent::FolderSize { path, bytes, items } => {
                     if let Some(&idx) = self.entry_index_by_path.get(&path) {
-                        self.entries[idx].dir_size = Some(bytes);
+                        Arc::make_mut(&mut self.entries[idx]).dir_size = Some(bytes);
                         if self.settings.sort.primary == SortColumn::Size {
                             self.schedule_compute(ctx, 0.0);
                         }
@@ -625,24 +636,39 @@ impl StrataApp {
                 self.mismatch_count = snap.mismatch_count;
                 self.total_visible_bytes = snap.total_visible_bytes;
                 self.total_bytes = snap.total_bytes;
-                self.compute_pending = false;
+                self.compute_in_flight = false;
             }
         }
 
-        // Throttle background recomputes during streaming scans so UI stays silky smooth!
+        // Adaptive single-flight throttle so 100k–300k+ files stay buttery smooth & low RAM!
         if scan_just_finished {
-            self.dispatch_compute_now(ctx);
+            if self.compute_in_flight {
+                self.compute_dirty = true;
+            } else {
+                self.dispatch_compute_now(ctx);
+            }
         } else if got_new_data {
+            let interval = if self.entries.len() > 50_000 {
+                1.5
+            } else if self.entries.len() > 5_000 {
+                0.65
+            } else {
+                0.22
+            };
             let now = ctx.input(|i| i.time);
-            if now - self.last_compute_sent_at >= 0.25 {
+            if !self.compute_in_flight && now - self.last_compute_sent_at >= interval {
                 self.dispatch_compute_now(ctx);
             } else {
-                self.schedule_compute(ctx, 0.22);
+                self.schedule_compute(ctx, interval);
             }
         }
 
-        if let Some(due) = self.compute_scheduled_at {
-            if ctx.input(|i| i.time) >= due {
+        if !self.compute_in_flight && self.compute_dirty {
+            if let Some(due) = self.compute_scheduled_at {
+                if ctx.input(|i| i.time) >= due {
+                    self.dispatch_compute_now(ctx);
+                }
+            } else {
                 self.dispatch_compute_now(ctx);
             }
         }
@@ -1920,6 +1946,71 @@ impl StrataApp {
                     }
 
                     ui.add_space(10.0);
+                    section_heading(ui, "BY TYPE (ALL DRIVES / SYSTEM)", p);
+                    let sidebar_types: &[(FileCategory, &str)] = &[
+                        (FileCategory::Folder, "Folders"),
+                        (FileCategory::Spreadsheet, "Excel / Sheets"),
+                        (FileCategory::Document, "Docs / Word"),
+                        (FileCategory::Pdf, "PDFs"),
+                        (FileCategory::Image, "Images"),
+                        (FileCategory::Video, "Videos"),
+                        (FileCategory::Audio, "Audio / Music"),
+                        (FileCategory::Presentation, "Slides / PPT"),
+                        (FileCategory::Ebook, "Ebooks"),
+                        (FileCategory::Archive, "Archives / ZIP"),
+                        (FileCategory::Code, "Code"),
+                        (FileCategory::DataConfig, "Data & DB"),
+                        (FileCategory::Program, "Apps / EXE"),
+                        (FileCategory::Font, "Fonts"),
+                        (FileCategory::Model3dCad, "3D / CAD"),
+                        (FileCategory::SystemTemp, "System / Temp"),
+                    ];
+                    for &(cat, label) in sidebar_types {
+                        let st = self.cat_stats.get(&cat).copied().unwrap_or_default();
+                        let active = self.filter.selected_categories.len() == 1
+                            && self.filter.selected_categories.contains(&cat);
+                        let col = category_color(cat, p.dark);
+                        let resp = ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                            paint_category_icon(ui.painter(), ir, cat, p.dark);
+                            let lbl = ui.selectable_label(
+                                active,
+                                RichText::new(label).size(11.5).color(if active {
+                                    p.text_primary
+                                } else {
+                                    p.text_secondary
+                                }),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if st.count > 0 {
+                                    ui.label(
+                                        RichText::new(format_count(st.count))
+                                            .size(10.0)
+                                            .color(col),
+                                    );
+                                }
+                            });
+                            lbl
+                        });
+                        if resp.inner.clicked() {
+                            if active {
+                                self.filter.selected_categories.clear();
+                                self.schedule_compute(ctx, 0.0);
+                            } else {
+                                self.filter.selected_categories.clear();
+                                self.filter.selected_categories.insert(cat);
+                                // Auto-scan All Drives once so user immediately gets every Folder/Excel/Doc/Image across all drives!
+                                // Reuses loaded index on subsequent clicks for instant switching!
+                                if self.scope != BrowseScope::AllDrives {
+                                    self.open_all_drives(ctx);
+                                } else {
+                                    self.schedule_compute(ctx, 0.0);
+                                }
+                            }
+                        }
+                    }
+
+                    ui.add_space(10.0);
                     section_heading(ui, "CLASSIFICATION", p);
                     for (sf, cnt, col) in [
                         (SafetyFilter::Important, self.safety_counts.important, p.ok),
@@ -2296,7 +2387,7 @@ impl StrataApp {
 
                 if self.filtered_indices.is_empty() {
                     ui.centered_and_justified(|ui| {
-                        if self.scanning || self.compute_pending {
+                        if self.scanning || self.compute_in_flight {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label("Loading files safely in background...");
@@ -2542,10 +2633,12 @@ impl StrataApp {
         let mut context_action: Option<ContextCmd> = None;
 
         ScrollArea::vertical().id_salt("grouped_scroll").show(ui, |ui| {
+            let group_cap = self.filtered_indices.len().min(35_000);
+            let slice = &self.filtered_indices[..group_cap];
             match self.settings.group_by {
                 GroupBy::Category => {
                     let mut groups: BTreeMap<FileCategory, Vec<usize>> = BTreeMap::new();
-                    for &idx in &self.filtered_indices {
+                    for &idx in slice {
                         groups.entry(self.entries[idx].category).or_default().push(idx);
                     }
                     for (cat, idxs) in groups {
@@ -2563,7 +2656,7 @@ impl StrataApp {
                 }
                 GroupBy::Status => {
                     let mut groups: BTreeMap<SafetyTag, Vec<usize>> = BTreeMap::new();
-                    for &idx in &self.filtered_indices {
+                    for &idx in slice {
                         groups.entry(self.entries[idx].safety.primary).or_default().push(idx);
                     }
                     for (tag, idxs) in groups {
@@ -2581,7 +2674,7 @@ impl StrataApp {
                 }
                 GroupBy::Extension => {
                     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-                    for &idx in &self.filtered_indices {
+                    for &idx in slice {
                         let key = if self.entries[idx].is_dir {
                             "Folders".to_string()
                         } else if self.entries[idx].ext.is_empty() {
@@ -2604,6 +2697,17 @@ impl StrataApp {
                         }
                     }
                 }
+            }
+            if self.filtered_indices.len() > group_cap {
+                ui.label(
+                    RichText::new(format!(
+                        "Grouped view sampled first {} of {} items for speed. Use Table view or sidebar Type filters to see all.",
+                        format_count(group_cap),
+                        format_count(self.filtered_indices.len())
+                    ))
+                    .size(11.0)
+                    .color(p.text_muted),
+                );
             }
         });
 
@@ -2847,7 +2951,7 @@ impl StrataApp {
                             .size(11.0)
                             .color(p.accent),
                         );
-                    } else if self.compute_pending {
+                    } else if self.compute_in_flight {
                         ui.spinner();
                         ui.label(RichText::new("Sorting...").size(11.0).color(p.accent));
                     } else {
@@ -3556,7 +3660,7 @@ fn entry_context_menu(
 #[allow(clippy::too_many_arguments)]
 fn render_group_header(
     ui: &mut Ui,
-    entries: &[FileEntry],
+    entries: &[Arc<FileEntry>],
     idxs: &[usize],
     title: &str,
     col: Color32,
@@ -3597,7 +3701,7 @@ fn render_group_header(
 #[allow(clippy::too_many_arguments)]
 fn render_group_rows(
     ui: &mut Ui,
-    entries: &[FileEntry],
+    entries: &[Arc<FileEntry>],
     idxs: &[usize],
     selected_set: &BTreeSet<PathBuf>,
     pinned_list: &[PathBuf],

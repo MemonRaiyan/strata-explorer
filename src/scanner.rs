@@ -22,7 +22,7 @@ use std::time::{Instant, SystemTime};
 pub enum ScanEvent {
     Batch {
         gen: u64,
-        entries: Vec<FileEntry>,
+        entries: Vec<Arc<FileEntry>>,
     },
     Done {
         gen: u64,
@@ -41,7 +41,7 @@ pub enum ScanEvent {
     },
 }
 
-/// Complete precomputed view sent from the background compute worker to the UI thread.
+/// Complete precomputed view sent from the single-flight background compute worker.
 /// The UI thread NEVER sorts, filters, or aggregates stats directly!
 pub struct ViewSnapshot {
     pub gen: u64,
@@ -54,7 +54,7 @@ pub struct ViewSnapshot {
     pub total_bytes: u64,
 }
 
-/// Spawn a fast non-blocking single-folder or multi-root recursive scan.
+/// Spawn a fast, memory-bounded, non-blocking directory scan.
 /// Skips NTFS reparse points / symlink loops and counts protected folders gracefully.
 pub fn spawn_scan(
     gen: u64,
@@ -68,12 +68,13 @@ pub fn spawn_scan(
     let repaint = Arc::new(repaint);
     std::thread::spawn(move || {
         let start = Instant::now();
-        let mut batch = Vec::with_capacity(512);
+        let mut batch: Vec<Arc<FileEntry>> = Vec::with_capacity(1024);
         let mut error = None;
         let mut skipped_dirs = 0usize;
+        let magic_limit = if deep_magic { 10_000 } else { 300 };
         let mut magic_candidates: Vec<(PathBuf, String, FileCategory)> = Vec::new();
         let mut last_flush = Instant::now();
-        let max_entries = if recursive { 200_000usize } else { 500_000usize };
+        let max_entries = if recursive { 300_000usize } else { 500_000usize };
         let mut count = 0usize;
 
         for root in &roots {
@@ -92,7 +93,6 @@ pub fn spawn_scan(
                             let Ok(ent) = res else {
                                 return false;
                             };
-                            // Avoid infinite Windows junction/symlink loops (e.g. Documents and Settings)
                             if ent.file_type.is_dir() && is_reparse_point_entry(ent) {
                                 return false;
                             }
@@ -123,13 +123,15 @@ pub fn spawn_scan(
                         }
                     };
                     let entry = build_entry(path, root, &meta);
-                    if should_sniff_magic(&entry, deep_magic) {
+                    // Cap magic_candidates inside scan loop to avoid unbounded RAM growth at 100k+ files!
+                    if magic_candidates.len() < magic_limit && should_sniff_magic(&entry, deep_magic)
+                    {
                         magic_candidates.push((entry.path.clone(), entry.ext.clone(), entry.category));
                     }
-                    batch.push(entry);
+                    batch.push(Arc::new(entry));
                     count += 1;
 
-                    if batch.len() >= 1500 || last_flush.elapsed().as_millis() >= 110 {
+                    if batch.len() >= 2500 || last_flush.elapsed().as_millis() >= 180 {
                         let _ = tx.send(ScanEvent::Batch {
                             gen,
                             entries: std::mem::take(&mut batch),
@@ -140,7 +142,7 @@ pub fn spawn_scan(
 
                     if count >= max_entries {
                         error = Some(format!(
-                            "Safe cap reached ({} items). Filter or narrow your folder for faster browsing.",
+                            "Safe cap reached ({} items). Use sidebar Type filters or narrow a folder to go deeper.",
                             format_count(max_entries)
                         ));
                         break;
@@ -164,17 +166,19 @@ pub fn spawn_scan(
                                 continue;
                             };
                             let entry = build_entry(path, root, &meta);
-                            if should_sniff_magic(&entry, deep_magic) {
+                            if magic_candidates.len() < magic_limit
+                                && should_sniff_magic(&entry, deep_magic)
+                            {
                                 magic_candidates.push((
                                     entry.path.clone(),
                                     entry.ext.clone(),
                                     entry.category,
                                 ));
                             }
-                            batch.push(entry);
+                            batch.push(Arc::new(entry));
                             count += 1;
 
-                            if batch.len() >= 800 || last_flush.elapsed().as_millis() >= 45 {
+                            if batch.len() >= 1000 || last_flush.elapsed().as_millis() >= 60 {
                                 let _ = tx.send(ScanEvent::Batch {
                                     gen,
                                     entries: std::mem::take(&mut batch),
@@ -207,11 +211,8 @@ pub fn spawn_scan(
         });
         repaint();
 
-        // Background magic-byte sniffing (kept light by default for instant speed)
         if !magic_candidates.is_empty() && !cancel.load(AtomicOrdering::Relaxed) {
-            let limit = if deep_magic { 20_000 } else { 300 };
-            let slice = &magic_candidates[..magic_candidates.len().min(limit)];
-            let updates: Vec<(PathBuf, FileCategory, String, String, bool)> = slice
+            let updates: Vec<(PathBuf, FileCategory, String, String, bool)> = magic_candidates
                 .par_iter()
                 .filter_map(|(path, ext, ext_cat)| {
                     if cancel.load(AtomicOrdering::Relaxed) {
@@ -245,8 +246,9 @@ pub fn spawn_recycle_scan(
 ) {
     std::thread::spawn(move || {
         let start = Instant::now();
-        let (entries, skipped_dirs) = scan_recycle_bin(&drives);
-        if !entries.is_empty() {
+        let (raw_entries, skipped_dirs) = scan_recycle_bin(&drives);
+        if !raw_entries.is_empty() {
+            let entries: Vec<Arc<FileEntry>> = raw_entries.into_iter().map(Arc::new).collect();
             let _ = tx.send(ScanEvent::Batch { gen, entries });
             repaint();
         }
@@ -260,10 +262,11 @@ pub fn spawn_recycle_scan(
     });
 }
 
-/// Compute stats + filter + sort completely OFF the UI thread so scrolling/clicking NEVER freezes!
+/// Compute stats + filter + sort completely OFF the UI thread using cheap `Arc<FileEntry>` pointers!
+/// Zero string or PathBuf cloning even at 300,000+ files!
 pub fn spawn_view_compute(
     gen: u64,
-    entries: Arc<Vec<FileEntry>>,
+    entries: Vec<Arc<FileEntry>>,
     filter: FilterState,
     sort: SortSpec,
     tx: Sender<ViewSnapshot>,
@@ -279,7 +282,7 @@ pub fn spawn_view_compute(
         let rel_ref = filter.related_ref.as_ref();
         let rel_mode = filter.related_mode;
 
-        for e in entries.iter() {
+        for e in &entries {
             if !filter.show_hidden && (e.attrs.hidden || e.attrs.system) {
                 continue;
             }
@@ -289,13 +292,16 @@ pub fn spawn_view_compute(
                 st.bytes = st.bytes.saturating_add(e.size);
                 total_bytes = total_bytes.saturating_add(e.size);
                 let key = if e.ext.is_empty() {
-                    "(no ext)".to_string()
+                    "(no ext)"
                 } else {
-                    e.ext.clone()
+                    e.ext.as_str()
                 };
-                let es = ext_map.entry(key).or_insert((0, 0, e.category));
-                es.0 += 1;
-                es.1 = es.1.saturating_add(e.size);
+                if let Some(es) = ext_map.get_mut(key) {
+                    es.0 += 1;
+                    es.1 = es.1.saturating_add(e.size);
+                } else {
+                    ext_map.insert(key.to_string(), (1, e.size, e.category));
+                }
             }
             if e.safety.is_important {
                 sc.important += 1;
@@ -330,7 +336,7 @@ pub fn spawn_view_compute(
             .collect();
         ext_stats.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let filtered_indices = filter_and_sort(&entries, &filter, &sort);
+        let filtered_indices = filter_and_sort_arc(&entries, &filter, &sort);
         let total_visible_bytes = filtered_indices
             .iter()
             .map(|&i| entries[i].effective_size())
@@ -560,7 +566,11 @@ pub fn parse_size_literal(s: &str) -> Option<u64> {
     Some((num * mult) as u64)
 }
 
-pub fn filter_and_sort(entries: &[FileEntry], filter: &FilterState, sort: &SortSpec) -> Vec<usize> {
+pub fn filter_and_sort_arc(
+    entries: &[Arc<FileEntry>],
+    filter: &FilterState,
+    sort: &SortSpec,
+) -> Vec<usize> {
     let now = SystemTime::now();
     let query = parse_query(&filter.search);
     let has_query = !filter.search.trim().is_empty();

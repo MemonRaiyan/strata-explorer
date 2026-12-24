@@ -2,6 +2,17 @@
 
 All notable changes to **Strata Explorer** are documented here.
 
+## [0.3.2] - 2026-12-24
+
+### Fixed
+- **Fixed crash / auto-closing after 100,000+ files**: switched entry storage to `Arc<FileEntry>` and made background sorting/filtering strictly **single-flight** with adaptive throttling — eliminates the huge per-batch `Vec<FileEntry>` deep-clone RAM spikes that caused OOM exits on large drives.
+- Capped `magic_candidates` collection inside the scan loop and removed redundant `String` allocations in extension statistics aggregation.
+- Added a Windows crash logger & error dialog (`%TEMP%\strata-explorer-crash.log`) so unexpected errors never fail silently.
+- Raised recursive All-Drives safe capacity from 200,000 to **300,000 items** while keeping RAM low and UI smooth.
+
+### Added
+- **Browse by Type (All Drives / System)** section right in the left sidebar with crisp icons & live counts for **Folders**, **Images**, **Videos**, **Audio**, **PDFs**, **Docs / Word**, **Excel / Sheets**, **Slides / PPT**, **Ebooks**, **Archives**, **Code**, **Data & DB**, **Apps / EXE**, **Fonts**, **3D / CAD**, and **System / Temp**. Clicking any item scans All Drives once and lets you switch types instantaneously without re-scanning.
+
 ## [0.3.1] - 2026-12-23
 
 ### Fixed

@@ -3,7 +3,7 @@
 ; optional "Open with Strata Explorer" context menu entry, and proper uninstaller.
 
 #define MyAppName "Strata Explorer"
-#define MyAppVersion "0.3.1"
+#define MyAppVersion "0.3.2"
 #define MyAppPublisher "MemonRaiyan"
 #define MyAppExeName "strata-explorer.exe"
 

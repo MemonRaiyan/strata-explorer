@@ -33,7 +33,7 @@ That automatically downloads the latest release, installs Strata Explorer (no ad
 
 ---
 
-## Highlights (v0.3.1)
+## Highlights (v0.3.2)
 
 - **Zero-Freeze Architecture (Never Stops Responding)**
   - All scanning, stats aggregation, filtering, sorting, drive detection, and Recycle Bin parsing run on **background threads** — the UI thread **never** sorts or filters directly.
