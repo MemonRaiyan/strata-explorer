@@ -33,7 +33,16 @@ That automatically downloads the latest release, installs Strata Explorer (no ad
 
 ---
 
-## Highlights (v0.3.2)
+## Highlights (v0.4.0)
+
+- **Unlimited All-Drive Scanning (No 300k Cap)**
+  - Indexes **every accessible file** across all drives with no artificial safe cap.
+  - Ultra-lean memory footprint (`Arc<FileEntry>` + slim hash index instead of duplicating full `PathBuf`s, adaptive single-flight background compute, and capped magic-byte queues).
+- **Non-System & My Backup Filters + Easy Bulk Backup**
+  - One-click **`Non-System`** pill (hides `Windows`, `System32`, `Program Files`, `ProgramData`, `WinSxS`, `Boot`, `.dll`/`.sys`/etc.) and **`My Backup`** pill (shows only non-system, non-junk, non-temp real files ready to back up!).
+  - **Checkboxes on every row** + header select-all + **`Select All` / `Copy` / `Backup / Transfer…` / `Deselect`** buttons — tick dozens or thousands of files without holding `Ctrl`.
+  - **`Preserve original drive & folder structure`** option inside **Backup / Transfer** (`C:\Users\...\file.ext` → `E:\StrataBackup\C\Users\...\file.ext`) so multi-drive backups to external hard drives stay organized with zero name collisions!
+  - New search operators: `tag:nonsystem` and `tag:backup`.
 
 - **Zero-Freeze Architecture (Never Stops Responding)**
   - All scanning, stats aggregation, filtering, sorting, drive detection, and Recycle Bin parsing run on **background threads** — the UI thread **never** sorts or filters directly.

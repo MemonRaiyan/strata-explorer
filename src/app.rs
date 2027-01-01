@@ -61,6 +61,7 @@ enum Modal {
         sources: Vec<PathBuf>,
         op: TransferOp,
         dest: String,
+        preserve_structure: bool,
     },
     Analytics,
     Help,
@@ -100,7 +101,8 @@ pub struct StrataApp {
     // Entries & single-flight async compute pipeline (UI thread NEVER sorts/filters!)
     entries: Vec<Arc<FileEntry>>,
     filtered_indices: Vec<usize>,
-    entry_index_by_path: HashMap<PathBuf, usize>,
+    /// Slim hash -> index map (16 B/entry instead of duplicating full PathBufs at 1M+ files!).
+    entry_hash_to_idx: HashMap<u64, usize>,
     cat_stats: HashMap<FileCategory, CategoryCount>,
     safety_counts: SafetyCounts,
     ext_stats: Vec<(String, usize, u64, FileCategory)>,
@@ -188,7 +190,7 @@ impl StrataApp {
             drives_rx,
             entries: Vec::new(),
             filtered_indices: Vec::new(),
-            entry_index_by_path: HashMap::new(),
+            entry_hash_to_idx: HashMap::new(),
             cat_stats: HashMap::new(),
             safety_counts: SafetyCounts::default(),
             ext_stats: Vec::new(),
@@ -285,10 +287,23 @@ impl StrataApp {
         });
     }
 
+    fn find_entry_idx(&self, path: &Path) -> Option<usize> {
+        let h = hash_path(path);
+        if let Some(&idx) = self.entry_hash_to_idx.get(&h) {
+            if let Some(e) = self.entries.get(idx) {
+                if e.path == path {
+                    return Some(idx);
+                }
+            }
+        }
+        // Fallback if hash ever collided
+        self.entries.iter().position(|e| e.path == path)
+    }
+
     fn reset_view_buffers(&mut self) {
         self.entries.clear();
         self.filtered_indices.clear();
-        self.entry_index_by_path.clear();
+        self.entry_hash_to_idx.clear();
         self.cat_stats.clear();
         self.safety_counts = SafetyCounts::default();
         self.ext_stats.clear();
@@ -463,9 +478,8 @@ impl StrataApp {
             return;
         }
         let has_system = paths.iter().any(|p| {
-            self.entry_index_by_path
-                .get(p)
-                .map(|&i| self.entries[i].safety.is_system)
+            self.find_entry_idx(p)
+                .map(|i| self.entries[i].safety.is_system)
                 .unwrap_or(false)
         });
         let force_perm = permanent || self.scope == BrowseScope::RecycleBin;
@@ -483,6 +497,7 @@ impl StrataApp {
         op: TransferOp,
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
+        preserve_structure: bool,
     ) {
         if sources.is_empty() || self.guard_read_only(ctx) {
             return;
@@ -509,6 +524,7 @@ impl StrataApp {
             sources,
             dest_dir,
             self.settings.conflict_policy,
+            preserve_structure,
             cancel,
             self.transfer_tx.clone(),
             move || ctx_c.request_repaint(),
@@ -525,7 +541,7 @@ impl StrataApp {
         let Some(dest_dir) = orig.parent().map(|p| p.to_path_buf()) else {
             return;
         };
-        self.start_transfer(ctx, TransferOp::Move, vec![entry.path.clone()], dest_dir);
+        self.start_transfer(ctx, TransferOp::Move, vec![entry.path.clone()], dest_dir, false);
     }
 
     fn paste_clipboard(&mut self, ctx: &egui::Context) {
@@ -543,7 +559,7 @@ impl StrataApp {
         if op == TransferOp::Move {
             self.clipboard = None;
         }
-        self.start_transfer(ctx, op, clip.paths, target);
+        self.start_transfer(ctx, op, clip.paths, target, false);
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -558,7 +574,7 @@ impl StrataApp {
                 ScanEvent::Batch { gen, entries } if gen == self.scan_gen => {
                     for entry in entries {
                         let idx = self.entries.len();
-                        self.entry_index_by_path.insert(entry.path.clone(), idx);
+                        self.entry_hash_to_idx.entry(hash_path(&entry.path)).or_insert(idx);
                         self.entries.push(entry);
                     }
                     got_new_data = true;
@@ -578,7 +594,7 @@ impl StrataApp {
                 }
                 ScanEvent::MagicUpdates { gen, updates } if gen == self.scan_gen => {
                     for (path, cat, label, mime, mismatch) in updates {
-                        if let Some(&idx) = self.entry_index_by_path.get(&path) {
+                        if let Some(idx) = self.find_entry_idx(&path) {
                             let e = Arc::make_mut(&mut self.entries[idx]);
                             e.magic_label = Some(label.clone());
                             e.magic_mismatch = mismatch;
@@ -606,7 +622,7 @@ impl StrataApp {
                     got_new_data = true;
                 }
                 ScanEvent::FolderSize { path, bytes, items } => {
-                    if let Some(&idx) = self.entry_index_by_path.get(&path) {
+                    if let Some(idx) = self.find_entry_idx(&path) {
                         Arc::make_mut(&mut self.entries[idx]).dir_size = Some(bytes);
                         if self.settings.sort.primary == SortColumn::Size {
                             self.schedule_compute(ctx, 0.0);
@@ -648,7 +664,9 @@ impl StrataApp {
                 self.dispatch_compute_now(ctx);
             }
         } else if got_new_data {
-            let interval = if self.entries.len() > 50_000 {
+            let interval = if self.entries.len() > 200_000 {
+                3.0
+            } else if self.entries.len() > 50_000 {
                 1.5
             } else if self.entries.len() > 5_000 {
                 0.65
@@ -770,7 +788,7 @@ impl StrataApp {
             return;
         }
         if let Some(p) = self.selected.iter().next().cloned() {
-            if let Some(&idx) = self.entry_index_by_path.get(&p) {
+            if let Some(idx) = self.find_entry_idx(&p) {
                 let e = &self.entries[idx];
                 let mut r = RelatedReference {
                     tokens: tokenize_stem(&e.name_lower, &e.ext),
@@ -849,7 +867,7 @@ impl StrataApp {
         }
         if self.selected.len() == 1 {
             if let Some(path) = self.selected.iter().next().cloned() {
-                if let Some(&idx) = self.entry_index_by_path.get(&path) {
+                if let Some(idx) = self.find_entry_idx(&path) {
                     let e = &self.entries[idx];
                     self.preview.request_preview(
                         ctx,
@@ -868,7 +886,7 @@ impl StrataApp {
 
     fn activate_entry(&mut self, ctx: &egui::Context, path: &Path) {
         // Use cached entry metadata so we NEVER block the UI thread checking disk!
-        let info = self.entry_index_by_path.get(path).map(|&i| {
+        let info = self.find_entry_idx(path).map(|i| {
             let e = &self.entries[i];
             (
                 e.is_dir,
@@ -916,6 +934,7 @@ impl StrataApp {
             sources: paths,
             op,
             dest: default_dest.to_string_lossy().into_owned(),
+            preserve_structure: self.scope == BrowseScope::AllDrives || self.recursive,
         });
     }
 
@@ -1328,6 +1347,8 @@ impl StrataApp {
                                 for sf in SafetyFilter::ALL {
                                     let count = match sf {
                                         SafetyFilter::All => total_count,
+                                        SafetyFilter::NonSystem => self.safety_counts.non_system,
+                                        SafetyFilter::BackupReady => self.safety_counts.backup_ready,
                                         SafetyFilter::Important => self.safety_counts.important,
                                         SafetyFilter::Standard => self.safety_counts.standard,
                                         SafetyFilter::NonImportant => self.safety_counts.non_important,
@@ -1338,6 +1359,8 @@ impl StrataApp {
                                     };
                                     let color = match sf {
                                         SafetyFilter::All => p.accent,
+                                        SafetyFilter::NonSystem => p.ok,
+                                        SafetyFilter::BackupReady => p.accent,
                                         SafetyFilter::Important => p.ok,
                                         SafetyFilter::Standard => p.text_secondary,
                                         SafetyFilter::NonImportant => p.muted_tag,
@@ -1688,13 +1711,42 @@ impl StrataApp {
                                 self.modal = Some(Modal::NewFolder("New Folder".into()));
                             }
                         }
-                        if !self.selected.is_empty() && !self.settings.read_only_mode {
+                        if !self.filtered_indices.is_empty() {
                             if ui
-                                .small_button(RichText::new("Transfer…").color(p.accent))
+                                .small_button(format!(
+                                    "Select All ({})",
+                                    format_count(self.filtered_indices.len())
+                                ))
+                                .on_hover_text("Select every currently filtered item for bulk copy / backup (Ctrl+A)")
                                 .clicked()
                             {
+                                for &idx in &self.filtered_indices {
+                                    self.selected.insert(self.entries[idx].path.clone());
+                                }
+                            }
+                        }
+                        if !self.selected.is_empty() {
+                            if ui.small_button("Copy").clicked() {
                                 let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
-                                self.open_transfer_modal(ctx, TransferOp::Copy, paths);
+                                self.toast(ctx, format!("Copied {} item(s) — navigate & Ctrl+V", paths.len()), false);
+                                self.clipboard = Some(FileClipboard {
+                                    mode: ClipboardMode::Copy,
+                                    paths,
+                                });
+                            }
+                            if !self.settings.read_only_mode {
+                                if ui
+                                    .small_button(RichText::new("Backup / Transfer…").color(p.accent))
+                                    .on_hover_text("Copy or move all selected items to your external drive / backup folder (Ctrl+T)")
+                                    .clicked()
+                                {
+                                    let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
+                                    self.open_transfer_modal(ctx, TransferOp::Copy, paths);
+                                }
+                            }
+                            if ui.small_button("Deselect").clicked() {
+                                self.selected.clear();
+                                self.preview.clear_preview();
                             }
                         }
                     });
@@ -2013,6 +2065,8 @@ impl StrataApp {
                     ui.add_space(10.0);
                     section_heading(ui, "CLASSIFICATION", p);
                     for (sf, cnt, col) in [
+                        (SafetyFilter::NonSystem, self.safety_counts.non_system, p.ok),
+                        (SafetyFilter::BackupReady, self.safety_counts.backup_ready, p.accent),
                         (SafetyFilter::Important, self.safety_counts.important, p.ok),
                         (SafetyFilter::NonImportant, self.safety_counts.non_important, p.muted_tag),
                         (SafetyFilter::Risky, self.safety_counts.risky, p.danger),
@@ -2106,8 +2160,8 @@ impl StrataApp {
                         let bytes: u64 = self
                             .selected
                             .iter()
-                            .filter_map(|sp| self.entry_index_by_path.get(sp))
-                            .map(|&i| self.entries[i].effective_size())
+                            .filter_map(|sp| self.find_entry_idx(sp))
+                            .map(|i| self.entries[i].effective_size())
                             .sum();
                         ui.add_space(10.0);
                         ui.label(RichText::new(format!("{count} items selected")).size(15.5).strong());
@@ -2143,7 +2197,7 @@ impl StrataApp {
                     let Some(sel_path) = self.selected.iter().next().cloned() else {
                         return;
                     };
-                    let Some(&idx) = self.entry_index_by_path.get(&sel_path) else {
+                    let Some(idx) = self.find_entry_idx(&sel_path) else {
                         return;
                     };
                     let entry = self.entries[idx].clone();
@@ -2431,6 +2485,7 @@ impl StrataApp {
         let row_count = self.filtered_indices.len();
 
         let mut click_action: Option<(PathBuf, bool, bool)> = None;
+        let mut check_toggle: Option<PathBuf> = None;
         let mut open_action: Option<PathBuf> = None;
         let mut context_action: Option<ContextCmd> = None;
         let mut sort_click: Option<(SortColumn, bool)> = None;
@@ -2439,6 +2494,7 @@ impl StrataApp {
             .striped(true)
             .resizable(true)
             .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::exact(24.0)) // Checkbox
             .column(Column::remainder().at_least(200.0).clip(true))
             .column(Column::initial(84.0).at_least(68.0).clip(true))
             .column(Column::initial(80.0).at_least(60.0).clip(true))
@@ -2460,6 +2516,21 @@ impl StrataApp {
 
         builder
             .header(26.0, |mut header| {
+                header.col(|ui| {
+                    let all_sel = !indices.is_empty() && indices.iter().all(|&i| selected_set.contains(&entries[i].path));
+                    let mut checked = all_sel;
+                    if ui
+                        .checkbox(&mut checked, "")
+                        .on_hover_text("Toggle select all visible rows")
+                        .changed()
+                    {
+                        if checked {
+                            click_action = Some((PathBuf::from("__SELECT_ALL__"), false, false));
+                        } else {
+                            click_action = Some((PathBuf::from("__CLEAR_ALL__"), false, false));
+                        }
+                    }
+                });
                 let cols: Vec<(SortColumn, &str)> = if show_folder_col {
                     vec![
                         (SortColumn::Name, "Name"),
@@ -2512,9 +2583,17 @@ impl StrataApp {
             .body(|body| {
                 body.rows(row_height, row_count, |mut row| {
                     let entry = &entries[indices[row.index()]];
-                    row.set_selected(selected_set.contains(&entry.path));
+                    let is_sel = selected_set.contains(&entry.path);
+                    row.set_selected(is_sel);
                     let cat_col = category_color(entry.category, p.dark);
                     let tag_col = p.safety_color(entry.safety.primary);
+
+                    row.col(|ui| {
+                        let mut chk = is_sel;
+                        if ui.checkbox(&mut chk, "").changed() {
+                            check_toggle = Some(entry.path.clone());
+                        }
+                    });
 
                     row.col(|ui| {
                         let (icon_rect, _) =
@@ -2615,8 +2694,20 @@ impl StrataApp {
             self.settings.save();
             self.schedule_compute(ctx, 0.0);
         }
+        if let Some(p_chk) = check_toggle {
+            self.select_entry(ctx, &p_chk, true, false);
+        }
         if let Some((path, ctrl, shift)) = click_action {
-            self.select_entry(ctx, &path, ctrl, shift);
+            if path.as_os_str() == "__SELECT_ALL__" {
+                for &idx in &self.filtered_indices {
+                    self.selected.insert(self.entries[idx].path.clone());
+                }
+            } else if path.as_os_str() == "__CLEAR_ALL__" {
+                self.selected.clear();
+                self.preview.clear_preview();
+            } else {
+                self.select_entry(ctx, &path, ctrl, shift);
+            }
         }
         if let Some(path) = open_action {
             self.activate_entry(ctx, &path);
@@ -3019,7 +3110,7 @@ impl StrataApp {
         match cmd {
             ContextCmd::Open(p) => self.activate_entry(ctx, &p),
             ContextCmd::Restore(p) => {
-                if let Some(&idx) = self.entry_index_by_path.get(&p) {
+                if let Some(idx) = self.find_entry_idx(&p) {
                     let e = self.entries[idx].clone();
                     self.restore_from_recycle(ctx, &e);
                 }
@@ -3027,9 +3118,8 @@ impl StrataApp {
             ContextCmd::Reveal(p) => reveal_in_explorer(&p),
             ContextCmd::Terminal(p) => {
                 let is_dir = self
-                    .entry_index_by_path
-                    .get(&p)
-                    .map(|&i| self.entries[i].is_dir)
+                    .find_entry_idx(&p)
+                    .map(|i| self.entries[i].is_dir)
                     .unwrap_or(false);
                 let dir = if is_dir {
                     p
@@ -3071,7 +3161,7 @@ impl StrataApp {
                 self.open_transfer_modal(ctx, op, paths);
             }
             ContextCmd::ShowRelated(p, show_rel) => {
-                if let Some(&idx) = self.entry_index_by_path.get(&p) {
+                if let Some(idx) = self.find_entry_idx(&p) {
                     let e = self.entries[idx].clone();
                     self.set_related_from_entry(ctx, &e, show_rel);
                 }
@@ -3160,12 +3250,17 @@ impl StrataApp {
                         });
                     });
             }
-            Modal::Transfer { sources, op, dest } => {
+            Modal::Transfer {
+                sources,
+                op,
+                dest,
+                preserve_structure,
+            } => {
                 let mut start_now = None;
-                egui::Window::new("Transfer Files")
+                egui::Window::new("Backup / Transfer Files")
                     .collapsible(false)
                     .resizable(false)
-                    .default_width(480.0)
+                    .default_width(500.0)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .order(Order::Foreground)
                     .show(ctx, |ui| {
@@ -3173,9 +3268,13 @@ impl StrataApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label("Action:");
-                            ui.radio_value(op, TransferOp::Copy, "Copy (keep originals)");
+                            ui.radio_value(op, TransferOp::Copy, "Copy (safe backup)");
                             ui.radio_value(op, TransferOp::Move, "Move (transfer & remove)");
                         });
+                        ui.checkbox(
+                            preserve_structure,
+                            "Preserve original drive & folder structure (recommended for backups)",
+                        );
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label("If file exists:");
@@ -3193,8 +3292,8 @@ impl StrataApp {
                             }
                         });
                         ui.add_space(6.0);
-                        ui.label("Destination folder:");
-                        ui.add(egui::TextEdit::singleline(dest).desired_width(450.0));
+                        ui.label("Destination folder (e.g. your external hard drive):");
+                        ui.add(egui::TextEdit::singleline(dest).desired_width(470.0));
                         ui.add_space(6.0);
                         ui.label(RichText::new("Quick destinations:").size(11.0).color(p.text_muted));
                         ui.horizontal_wrapped(|ui| {
@@ -3204,8 +3303,13 @@ impl StrataApp {
                                 }
                             }
                             for d in &self.drives {
-                                if ui.small_button(format!("{}:\\", d.letter)).clicked() {
-                                    *dest = d.path.to_string_lossy().into_owned();
+                                let label = if d.label.is_empty() {
+                                    format!("{}:\\", d.letter)
+                                } else {
+                                    format!("{}: ({})", d.letter, d.label)
+                                };
+                                if ui.small_button(label).clicked() {
+                                    *dest = format!("{}:\\StrataBackup", d.letter);
                                 }
                             }
                             for pin in &self.settings.pinned {
@@ -3221,12 +3325,12 @@ impl StrataApp {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             let btn_lbl = match *op {
-                                TransferOp::Copy => "Start Copy",
+                                TransferOp::Copy => "Start Backup Copy",
                                 TransferOp::Move => "Start Move",
                             };
                             if ui.button(RichText::new(btn_lbl).strong().color(p.accent)).clicked() {
                                 let dest_pb = PathBuf::from(dest.trim());
-                                start_now = Some((*op, sources.clone(), dest_pb));
+                                start_now = Some((*op, sources.clone(), dest_pb, *preserve_structure));
                                 keep_open = false;
                             }
                             if ui.button("Cancel").clicked() {
@@ -3234,8 +3338,8 @@ impl StrataApp {
                             }
                         });
                     });
-                if let Some((t_op, t_src, t_dest)) = start_now {
-                    self.start_transfer(ctx, t_op, t_src, t_dest);
+                if let Some((t_op, t_src, t_dest, pres)) = start_now {
+                    self.start_transfer(ctx, t_op, t_src, t_dest, pres);
                 }
             }
             Modal::NewFolder(name) => {
@@ -3899,4 +4003,11 @@ fn strip_verbatim(p: &Path) -> PathBuf {
     } else {
         p.to_path_buf()
     }
+}
+
+fn hash_path(p: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    p.hash(&mut hasher);
+    hasher.finish()
 }

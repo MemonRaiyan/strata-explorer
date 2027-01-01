@@ -207,11 +207,13 @@ pub enum BreakdownMetric {
     Size,
 }
 
-/// Primary formal quick-filter for importance, relatedness, risk, and system files.
+/// Primary formal quick-filter for importance, non-system backup, relatedness, risk, and system files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SafetyFilter {
     #[default]
     All,
+    NonSystem,
+    BackupReady,
     Important,
     Standard,
     NonImportant,
@@ -222,8 +224,10 @@ pub enum SafetyFilter {
 }
 
 impl SafetyFilter {
-    pub const ALL: [SafetyFilter; 8] = [
+    pub const ALL: [SafetyFilter; 10] = [
         Self::All,
+        Self::NonSystem,
+        Self::BackupReady,
         Self::Important,
         Self::Standard,
         Self::NonImportant,
@@ -236,6 +240,8 @@ impl SafetyFilter {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
+            Self::NonSystem => "Non-System",
+            Self::BackupReady => "My Backup",
             Self::Important => "Important",
             Self::Standard => "Standard",
             Self::NonImportant => "Non-Important",
@@ -249,6 +255,8 @@ impl SafetyFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SafetyCounts {
+    pub non_system: usize,
+    pub backup_ready: usize,
     pub important: usize,
     pub standard: usize,
     pub non_important: usize,

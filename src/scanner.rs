@@ -74,7 +74,7 @@ pub fn spawn_scan(
         let magic_limit = if deep_magic { 10_000 } else { 300 };
         let mut magic_candidates: Vec<(PathBuf, String, FileCategory)> = Vec::new();
         let mut last_flush = Instant::now();
-        let max_entries = if recursive { 300_000usize } else { 500_000usize };
+        // No hard 300k cap — index every accessible file across all drives!
         let mut count = 0usize;
 
         for root in &roots {
@@ -131,21 +131,15 @@ pub fn spawn_scan(
                     batch.push(Arc::new(entry));
                     count += 1;
 
-                    if batch.len() >= 2500 || last_flush.elapsed().as_millis() >= 180 {
+                    let flush_count = if count > 100_000 { 5000 } else { 2500 };
+                    let flush_ms = if count > 100_000 { 260 } else { 180 };
+                    if batch.len() >= flush_count || last_flush.elapsed().as_millis() >= flush_ms {
                         let _ = tx.send(ScanEvent::Batch {
                             gen,
                             entries: std::mem::take(&mut batch),
                         });
                         repaint();
                         last_flush = Instant::now();
-                    }
-
-                    if count >= max_entries {
-                        error = Some(format!(
-                            "Safe cap reached ({} items). Use sidebar Type filters or narrow a folder to go deeper.",
-                            format_count(max_entries)
-                        ));
-                        break;
                     }
                 }
                 skipped_dirs += skipped_counter.load(AtomicOrdering::Relaxed);
@@ -192,9 +186,6 @@ pub fn spawn_scan(
                         error = Some(format!("Cannot access folder (protected or offline): {e}"));
                     }
                 }
-            }
-            if count >= max_entries {
-                break;
             }
         }
 
@@ -301,6 +292,12 @@ pub fn spawn_view_compute(
                     es.1 = es.1.saturating_add(e.size);
                 } else {
                     ext_map.insert(key.to_string(), (1, e.size, e.category));
+                }
+            }
+            if !e.safety.is_system {
+                sc.non_system += 1;
+                if !e.safety.is_non_important && !e.is_dir {
+                    sc.backup_ready += 1;
                 }
             }
             if e.safety.is_important {
@@ -502,6 +499,8 @@ struct ParsedQuery {
     exts: Vec<String>,
     types: Vec<FileCategory>,
     tags: Vec<SafetyTag>,
+    non_system_only: bool,
+    backup_only: bool,
     min_size: Option<u64>,
     max_size: Option<u64>,
 }
@@ -523,6 +522,8 @@ fn parse_query(raw: &str) -> ParsedQuery {
         } else if let Some(rest) = lower.strip_prefix("tag:") {
             for part in rest.split(',') {
                 match part {
+                    "nonsystem" | "non-system" | "user" => q.non_system_only = true,
+                    "backup" | "mybackup" => q.backup_only = true,
                     "important" | "imp" => q.tags.push(SafetyTag::Important),
                     "nonimportant" | "non-imp" | "temp" | "junk" => {
                         q.tags.push(SafetyTag::NonImportant)
@@ -612,6 +613,12 @@ pub fn filter_and_sort_arc(
                 if !query.exts.is_empty() && !query.exts.iter().any(|x| e.ext == *x) {
                     return false;
                 }
+                if query.non_system_only && e.safety.is_system {
+                    return false;
+                }
+                if query.backup_only && (e.safety.is_system || e.safety.is_non_important || e.is_dir) {
+                    return false;
+                }
                 if !query.tags.is_empty() && !query.tags.contains(&e.safety.primary) {
                     return false;
                 }
@@ -646,6 +653,8 @@ pub fn filter_and_sort_arc(
 fn matches_safety_filter(e: &FileEntry, filter: &FilterState) -> bool {
     match filter.safety {
         SafetyFilter::All => true,
+        SafetyFilter::NonSystem => !e.safety.is_system,
+        SafetyFilter::BackupReady => !e.safety.is_system && !e.safety.is_non_important && !e.is_dir,
         SafetyFilter::Important => e.safety.is_important,
         SafetyFilter::Standard => e.safety.primary == SafetyTag::Standard,
         SafetyFilter::NonImportant => e.safety.is_non_important,

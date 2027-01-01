@@ -78,6 +78,7 @@ pub fn spawn_transfer(
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
     conflict: ConflictPolicy,
+    preserve_structure: bool,
     cancel: Arc<AtomicBool>,
     tx: Sender<TransferEvent>,
     repaint: impl Fn() + Send + Sync + 'static,
@@ -101,7 +102,11 @@ pub fn spawn_transfer(
             let Some(name) = src.file_name().map(|s| s.to_string_lossy().into_owned()) else {
                 continue;
             };
-            let raw_dest = dest_dir.join(&name);
+            let raw_dest = if preserve_structure {
+                preserved_dest_path(&dest_dir, src)
+            } else {
+                dest_dir.join(&name)
+            };
 
             if op == TransferOp::Move && src == &raw_dest {
                 skipped += 1;
@@ -109,7 +114,14 @@ pub fn spawn_transfer(
             }
 
             let target = match conflict {
-                ConflictPolicy::AutoRename => unique_dest_path(&dest_dir, &name),
+                ConflictPolicy::AutoRename => {
+                    if raw_dest.exists() {
+                        let parent = raw_dest.parent().unwrap_or(&dest_dir);
+                        unique_dest_path(parent, &name)
+                    } else {
+                        raw_dest
+                    }
+                }
                 ConflictPolicy::Overwrite => raw_dest,
                 ConflictPolicy::Skip => {
                     if raw_dest.exists() {
@@ -122,6 +134,9 @@ pub fn spawn_transfer(
 
             if op == TransferOp::Move {
                 if !target.exists() || conflict == ConflictPolicy::Overwrite {
+                    if let Some(parent) = target.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
                     if fs::rename(src, &target).is_ok() {
                         fast_moved += 1;
                         continue;
@@ -300,4 +315,40 @@ fn stream_copy_file(
         on_chunk(n as u64);
     }
     Ok(())
+}
+
+/// Map `C:\Users\Alice\Docs\report.pdf` → `<dest>\C\Users\Alice\Docs\report.pdf`
+/// so multi-drive backups preserve full original folder hierarchy without collisions.
+pub fn preserved_dest_path(dest_root: &Path, src: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = dest_root.to_path_buf();
+    for comp in src.components() {
+        match comp {
+            Component::Prefix(pre) => {
+                let s = pre.as_os_str().to_string_lossy();
+                let clean = s.trim_start_matches(r"\\?\").replace(':', "");
+                if !clean.is_empty() {
+                    out.push(clean);
+                }
+            }
+            Component::RootDir => {}
+            Component::Normal(n) => out.push(n),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_drive_and_folder_structure_on_backup() {
+        let p = preserved_dest_path(
+            Path::new(r"E:\MyBackup"),
+            Path::new(r"C:\Users\Demo\Documents\tax.pdf"),
+        );
+        assert_eq!(p, PathBuf::from(r"E:\MyBackup\C\Users\Demo\Documents\tax.pdf"));
+    }
 }

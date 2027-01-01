@@ -2,6 +2,18 @@
 
 All notable changes to **Strata Explorer** are documented here.
 
+## [0.4.0] - 2027-01-01
+
+### Added
+- **Unlimited All-Drive Scanning**: removed the 300,000-item safe cap so every accessible file across all drives is indexed.
+- **`Non-System` & `My Backup` Filters** (in both top View bar and left sidebar) plus `tag:nonsystem` / `tag:backup` search operators. Expanded Windows system path rules (`Boot`, `PerfLogs`, `Config.Msi`, `MSOCache`, `$Windows.~BT`, `$Windows.~WS`, `AppData\Local\Packages`, `AppData\Local\Microsoft\Windows`).
+- **Row Checkboxes & Bulk Action Bar**: tick any combination of files and folders directly without holding `Ctrl`, plus header Select All, `Copy`, `Backup / Transfer…`, and `Deselect` buttons.
+- **Preserve Drive & Folder Structure Backup Transfer**: new checkbox in the **Backup / Transfer Files** modal (`C:\Users\...\report.pdf` → `E:\StrataBackup\C\Users\...\report.pdf`), enabled by default for All-Drives / recursive backups, plus drive quick-buttons targeting `<Drive>:\StrataBackup`.
+
+### Performance
+- Replaced `HashMap<PathBuf, usize>` with a slim collision-verified `HashMap<u64, usize>` index (cuts ~100 MB per million entries).
+- Increased adaptive batch flush thresholds and compute throttle interval above 200k files for smooth multi-hundred-thousand to million+ file scans.
+
 ## [0.3.2] - 2026-12-24
 
 ### Fixed

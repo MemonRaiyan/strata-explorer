@@ -154,7 +154,15 @@ pub fn classify_safety(
         || path_lower.contains("\\program files\\")
         || path_lower.contains("\\program files (x86)\\")
         || path_lower.contains("\\programdata\\")
-        || path_lower.starts_with("c:\\recovery");
+        || path_lower.contains("\\config.msi\\")
+        || path_lower.contains("\\$windows.~bt\\")
+        || path_lower.contains("\\$windows.~ws\\")
+        || path_lower.contains("\\msocache\\")
+        || path_lower.contains("\\appdata\\local\\packages\\")
+        || path_lower.contains("\\appdata\\local\\microsoft\\windows\\")
+        || path_lower.starts_with("c:\\recovery")
+        || path_lower.starts_with("c:\\boot\\")
+        || path_lower.starts_with("c:\\perflogs\\");
 
     if attrs.system {
         is_system = true;
