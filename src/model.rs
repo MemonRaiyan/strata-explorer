@@ -208,7 +208,7 @@ pub enum BreakdownMetric {
 }
 
 /// Primary formal quick-filter for importance, non-system backup, relatedness, risk, and system files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum SafetyFilter {
     #[default]
     All,
@@ -375,7 +375,8 @@ impl DateFilter {
 
 #[derive(Debug, Clone, Default)]
 pub struct FilterState {
-    pub safety: SafetyFilter,
+    pub selected_drives: BTreeSet<char>,
+    pub selected_safety: BTreeSet<SafetyFilter>,
     pub related_mode: RelatedMode,
     pub related_ref: Option<RelatedReference>,
     pub selected_categories: BTreeSet<FileCategory>,
@@ -389,7 +390,8 @@ pub struct FilterState {
 
 impl FilterState {
     pub fn is_active(&self) -> bool {
-        self.safety != SafetyFilter::All
+        !self.selected_drives.is_empty()
+            || !self.selected_safety.is_empty()
             || !self.selected_categories.is_empty()
             || self.selected_ext.is_some()
             || !self.search.trim().is_empty()
@@ -399,7 +401,8 @@ impl FilterState {
     }
 
     pub fn clear(&mut self) {
-        self.safety = SafetyFilter::All;
+        self.selected_drives.clear();
+        self.selected_safety.clear();
         self.selected_categories.clear();
         self.selected_ext = None;
         self.search.clear();
@@ -408,17 +411,94 @@ impl FilterState {
         self.only_mismatches = false;
     }
 
-    pub fn toggle_category(&mut self, cat: FileCategory, multi: bool) {
-        if multi {
-            if !self.selected_categories.remove(&cat) {
-                self.selected_categories.insert(cat);
+    pub fn toggle_drive(&mut self, letter: char) {
+        let up = letter.to_ascii_uppercase();
+        if !self.selected_drives.remove(&up) {
+            self.selected_drives.insert(up);
+        }
+    }
+
+    pub fn toggle_safety(&mut self, sf: SafetyFilter) {
+        if sf == SafetyFilter::All {
+            self.selected_safety.clear();
+            return;
+        }
+        if !self.selected_safety.remove(&sf) {
+            // Clear direct contradictions so clicking stays intuitive
+            match sf {
+                SafetyFilter::NonSystem => {
+                    self.selected_safety.remove(&SafetyFilter::System);
+                }
+                SafetyFilter::System => {
+                    self.selected_safety.remove(&SafetyFilter::NonSystem);
+                    self.selected_safety.remove(&SafetyFilter::BackupReady);
+                }
+                SafetyFilter::BackupReady => {
+                    self.selected_safety.remove(&SafetyFilter::System);
+                    self.selected_safety.remove(&SafetyFilter::NonImportant);
+                }
+                SafetyFilter::NonImportant => {
+                    self.selected_safety.remove(&SafetyFilter::BackupReady);
+                    self.selected_safety.remove(&SafetyFilter::Important);
+                }
+                SafetyFilter::Important => {
+                    self.selected_safety.remove(&SafetyFilter::NonImportant);
+                }
+                SafetyFilter::Related => {
+                    self.selected_safety.remove(&SafetyFilter::NonRelated);
+                }
+                SafetyFilter::NonRelated => {
+                    self.selected_safety.remove(&SafetyFilter::Related);
+                }
+                _ => {}
             }
-        } else if self.selected_categories.len() == 1 && self.selected_categories.contains(&cat) {
-            self.selected_categories.clear();
-        } else {
-            self.selected_categories.clear();
+            self.selected_safety.insert(sf);
+        }
+    }
+
+    pub fn toggle_category(&mut self, cat: FileCategory) {
+        if !self.selected_categories.remove(&cat) {
             self.selected_categories.insert(cat);
         }
+    }
+
+    /// Build a human-readable summary like `C: / Non-System + Important + Sheets / Docs`.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.selected_drives.is_empty() {
+            let d = self
+                .selected_drives
+                .iter()
+                .map(|c| format!("{c}:"))
+                .collect::<Vec<_>>()
+                .join("/");
+            parts.push(d);
+        }
+        for sf in &self.selected_safety {
+            parts.push(sf.label().to_string());
+        }
+        if !self.selected_categories.is_empty() {
+            let cats = self
+                .selected_categories
+                .iter()
+                .map(|c| c.label())
+                .collect::<Vec<_>>()
+                .join("/");
+            parts.push(cats);
+        }
+        if let Some(ref ext) = self.selected_ext {
+            parts.push(format!(".{ext}"));
+        }
+        if self.size_filter != SizeFilter::Any {
+            parts.push(self.size_filter.label().to_string());
+        }
+        if self.date_filter != DateFilter::Any {
+            parts.push(self.date_filter.label().to_string());
+        }
+        if self.only_mismatches {
+            parts.push("Mismatch".to_string());
+        }
+        parts.join(" + ")
     }
 }
 

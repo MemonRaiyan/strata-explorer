@@ -584,6 +584,9 @@ pub fn filter_and_sort_arc(
             if !filter.show_hidden && (e.attrs.hidden || e.attrs.system) {
                 return false;
             }
+            if !matches_drive_filter(e, filter) {
+                return false;
+            }
             if !matches_safety_filter(e, filter) {
                 return false;
             }
@@ -650,31 +653,49 @@ pub fn filter_and_sort_arc(
     indices
 }
 
+fn matches_drive_filter(e: &FileEntry, filter: &FilterState) -> bool {
+    if filter.selected_drives.is_empty() {
+        return true;
+    }
+    if let Some(first) = e.path.to_string_lossy().chars().next() {
+        let up = first.to_ascii_uppercase();
+        return filter.selected_drives.contains(&up);
+    }
+    false
+}
+
 fn matches_safety_filter(e: &FileEntry, filter: &FilterState) -> bool {
-    match filter.safety {
-        SafetyFilter::All => true,
-        SafetyFilter::NonSystem => !e.safety.is_system,
-        SafetyFilter::BackupReady => !e.safety.is_system && !e.safety.is_non_important && !e.is_dir,
-        SafetyFilter::Important => e.safety.is_important,
-        SafetyFilter::Standard => e.safety.primary == SafetyTag::Standard,
-        SafetyFilter::NonImportant => e.safety.is_non_important,
-        SafetyFilter::Risky => e.safety.is_risky,
-        SafetyFilter::System => e.safety.is_system,
-        SafetyFilter::Related => {
-            if let Some(ref r) = filter.related_ref {
-                is_related(r, &e.name_lower, &e.ext, e.category, filter.related_mode)
-            } else {
-                true
+    // AND across all selected safety flags so e.g. Non-System + Important works naturally!
+    for &sf in &filter.selected_safety {
+        let ok = match sf {
+            SafetyFilter::All => true,
+            SafetyFilter::NonSystem => !e.safety.is_system,
+            SafetyFilter::BackupReady => !e.safety.is_system && !e.safety.is_non_important && !e.is_dir,
+            SafetyFilter::Important => e.safety.is_important,
+            SafetyFilter::Standard => e.safety.primary == SafetyTag::Standard,
+            SafetyFilter::NonImportant => e.safety.is_non_important,
+            SafetyFilter::Risky => e.safety.is_risky,
+            SafetyFilter::System => e.safety.is_system,
+            SafetyFilter::Related => {
+                if let Some(ref r) = filter.related_ref {
+                    is_related(r, &e.name_lower, &e.ext, e.category, filter.related_mode)
+                } else {
+                    true
+                }
             }
-        }
-        SafetyFilter::NonRelated => {
-            if let Some(ref r) = filter.related_ref {
-                !is_related(r, &e.name_lower, &e.ext, e.category, filter.related_mode)
-            } else {
-                true
+            SafetyFilter::NonRelated => {
+                if let Some(ref r) = filter.related_ref {
+                    !is_related(r, &e.name_lower, &e.ext, e.category, filter.related_mode)
+                } else {
+                    true
+                }
             }
+        };
+        if !ok {
+            return false;
         }
     }
+    true
 }
 
 pub fn compare_entries(a: &FileEntry, b: &FileEntry, sort: &SortSpec) -> Ordering {

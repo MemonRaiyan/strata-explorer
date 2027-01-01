@@ -2,6 +2,18 @@
 
 All notable changes to **Strata Explorer** are documented here.
 
+## [0.4.1] - 2027-01-01
+
+### Fixed
+- **Stopped resetting / re-scanning from 1 when switching options**: clicking Types, Drives, or Status filters while in **All Drives** mode now filters the already-loaded index instantaneously with zero re-scan! Clicking a Drive row while in All Drives toggles that drive filter instead of wiping the full scan.
+
+### Added
+- **True Multi-Filter Composition** (e.g. `C: + Non-System + Important + Sheets/Docs`):
+  - **Drive filter pills** (`All Drives`, `C:`, `D:`, ...) — single-click multi-select (OR across selected drives).
+  - **Multi-select Status pills** (`Non-System`, `My Backup`, `Important`, `Standard`, `Non-Important`, `Related`, `Non-Related`, `Risky`, `System Files`) — single-click multi-select (AND across selected flags, auto-clearing direct contradictions like `System` vs `Non-System`).
+  - **Single-click multi-select Type pills** (both top bar and sidebar `BY TYPE` — no `Ctrl` needed! Combine `Sheets + Docs + PDF` directly).
+  - Live **Active Filters summary bar** displaying the combined query (e.g. `C: + Non-System + Important + Sheets/Docs`) with one-click `Clear All`.
+
 ## [0.4.0] - 2027-01-01
 
 ### Added

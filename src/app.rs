@@ -343,9 +343,8 @@ impl StrataApp {
         self.address_input = clean.to_string_lossy().into_owned();
         self.editing_address = false;
         self.filter.selected_ext = None;
-        if matches!(self.filter.safety, SafetyFilter::Related | SafetyFilter::NonRelated) {
-            self.filter.safety = SafetyFilter::All;
-        }
+        self.filter.selected_safety.remove(&SafetyFilter::Related);
+        self.filter.selected_safety.remove(&SafetyFilter::NonRelated);
         self.filter.related_ref = None;
         self.start_scan(ctx);
     }
@@ -775,11 +774,13 @@ impl StrataApp {
         }
         r.categories.insert(entry.category);
         self.filter.related_ref = Some(r);
-        self.filter.safety = if show_related {
+        self.filter.selected_safety.remove(&SafetyFilter::Related);
+        self.filter.selected_safety.remove(&SafetyFilter::NonRelated);
+        self.filter.selected_safety.insert(if show_related {
             SafetyFilter::Related
         } else {
             SafetyFilter::NonRelated
-        };
+        });
         self.schedule_compute(ctx, 0.0);
     }
 
@@ -1369,24 +1370,23 @@ impl StrataApp {
                                         SafetyFilter::Risky => p.danger,
                                         SafetyFilter::System => p.system,
                                     };
-                                    let active = self.filter.safety == sf;
+                                    let active = if sf == SafetyFilter::All {
+                                        self.filter.selected_safety.is_empty()
+                                    } else {
+                                        self.filter.selected_safety.contains(&sf)
+                                    };
                                     if draw_pill(ui, sf.label(), count, color, active, p) {
                                         if matches!(sf, SafetyFilter::Related | SafetyFilter::NonRelated) {
                                             self.ensure_related_ref();
                                         }
-                                        self.filter.safety = if active && sf != SafetyFilter::All {
-                                            SafetyFilter::All
-                                        } else {
-                                            sf
-                                        };
+                                        self.filter.toggle_safety(sf);
                                         self.schedule_compute(ctx, 0.0);
                                     }
                                 }
 
-                                if matches!(
-                                    self.filter.safety,
-                                    SafetyFilter::Related | SafetyFilter::NonRelated
-                                ) {
+                                if self.filter.selected_safety.contains(&SafetyFilter::Related)
+                                    || self.filter.selected_safety.contains(&SafetyFilter::NonRelated)
+                                {
                                     ui.separator();
                                     egui::ComboBox::from_id_salt("rel_mode_combo")
                                         .selected_text(self.filter.related_mode.label())
@@ -1419,8 +1419,26 @@ impl StrataApp {
 
                 ui.add_space(4.0);
 
-                // Row 2: Type Chips
+                // Row 2: Drive Pills (multi-select) + Type Chips (single-click multi-select)
                 ui.horizontal(|ui| {
+                    if self.scope == BrowseScope::AllDrives && !self.drives.is_empty() {
+                        ui.label(RichText::new("Drive:").size(11.0).color(p.text_muted));
+                        let all_d = self.filter.selected_drives.is_empty();
+                        if draw_pill_simple(ui, "All", p.accent, all_d, p) {
+                            self.filter.selected_drives.clear();
+                            self.schedule_compute(ctx, 0.0);
+                        }
+                        let drive_letters: Vec<char> = self.drives.iter().map(|d| d.letter).collect();
+                        for letter in drive_letters {
+                            let active = self.filter.selected_drives.contains(&letter.to_ascii_uppercase());
+                            if draw_pill_simple(ui, &format!("{letter}:"), p.accent, active, p) {
+                                self.filter.toggle_drive(letter);
+                                self.schedule_compute(ctx, 0.0);
+                            }
+                        }
+                        ui.separator();
+                    }
+
                     ui.label(RichText::new("Type:").size(11.0).color(p.text_muted));
                     ScrollArea::horizontal()
                         .id_salt("cat_chips_scroll")
@@ -1432,7 +1450,6 @@ impl StrataApp {
                                     self.filter.selected_categories.clear();
                                     self.schedule_compute(ctx, 0.0);
                                 }
-                                let multi = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
                                 for cat in FileCategory::ALL {
                                     let st = self.cat_stats.get(&cat).copied().unwrap_or_default();
                                     let selected = self.filter.selected_categories.contains(&cat);
@@ -1441,7 +1458,7 @@ impl StrataApp {
                                     }
                                     let col = category_color(cat, p.dark);
                                     if draw_pill(ui, cat.label(), st.count, col, selected, p) {
-                                        self.filter.toggle_category(cat, multi);
+                                        self.filter.toggle_category(cat);
                                         self.schedule_compute(ctx, 0.0);
                                     }
                                 }
@@ -1465,6 +1482,26 @@ impl StrataApp {
 
                 ui.add_space(3.0);
                 self.ui_breakdown_bar(ctx, ui);
+                let active_summary = self.filter.summary();
+                if !active_summary.is_empty() {
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Active filters:")
+                                .size(10.5)
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        badge(ui, &active_summary, p.accent);
+                        if ui
+                            .small_button(RichText::new("Clear All").color(p.danger))
+                            .clicked()
+                        {
+                            self.filter.clear();
+                            self.schedule_compute(ctx, 0.0);
+                        }
+                    });
+                }
                 ui.add_space(4.0);
 
                 // Row 3: Sorting, Filters, View Switch, and Actions
@@ -1851,7 +1888,7 @@ impl StrataApp {
                         ))
                         .clicked()
                     {
-                        self.filter.toggle_category(*cat, false);
+                        self.filter.toggle_category(*cat);
                         self.schedule_compute(ctx, 0.0);
                     }
                     x += w;
@@ -1989,16 +2026,53 @@ impl StrataApp {
                                     );
                                 }
                             });
-                        if ui
-                            .interact(r.response.rect, Id::new(("drive_row", d.letter)), Sense::click())
-                            .clicked()
-                        {
-                            self.navigate_to(ctx, d.path, true);
+                        let d_resp = ui.interact(
+                            r.response.rect,
+                            Id::new(("drive_row", d.letter)),
+                            Sense::click(),
+                        );
+                        if d_resp.clicked() {
+                            // In All Drives mode, clicking a drive FILTERS instantaneously (no re-scan from 1!)
+                            if self.scope == BrowseScope::AllDrives {
+                                self.filter.toggle_drive(d.letter);
+                                self.schedule_compute(ctx, 0.0);
+                            } else {
+                                self.navigate_to(ctx, d.path.clone(), true);
+                            }
                         }
+                        d_resp.context_menu(|ui| {
+                            if ui.button("Open Drive Root Folder").clicked() {
+                                self.filter.selected_drives.clear();
+                                self.navigate_to(ctx, d.path.clone(), true);
+                                ui.close_menu();
+                            }
+                            if ui.button("Filter in All Drives").clicked() {
+                                self.filter.selected_drives.insert(d.letter.to_ascii_uppercase());
+                                if self.scope != BrowseScope::AllDrives {
+                                    self.open_all_drives(ctx);
+                                } else {
+                                    self.schedule_compute(ctx, 0.0);
+                                }
+                                ui.close_menu();
+                            }
+                        });
                     }
 
                     ui.add_space(10.0);
-                    section_heading(ui, "BY TYPE (ALL DRIVES / SYSTEM)", p);
+                    ui.horizontal(|ui| {
+                        section_heading(ui, "BY TYPE (MULTI-SELECT)", p);
+                        if self.scope != BrowseScope::AllDrives {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .small_button("All Drives")
+                                    .on_hover_text("Load all drives once so you can filter instantly without re-scanning")
+                                    .clicked()
+                                {
+                                    self.open_all_drives(ctx);
+                                }
+                            });
+                        }
+                    });
                     let sidebar_types: &[(FileCategory, &str)] = &[
                         (FileCategory::Folder, "Folders"),
                         (FileCategory::Spreadsheet, "Excel / Sheets"),
@@ -2019,8 +2093,7 @@ impl StrataApp {
                     ];
                     for &(cat, label) in sidebar_types {
                         let st = self.cat_stats.get(&cat).copied().unwrap_or_default();
-                        let active = self.filter.selected_categories.len() == 1
-                            && self.filter.selected_categories.contains(&cat);
+                        let active = self.filter.selected_categories.contains(&cat);
                         let col = category_color(cat, p.dark);
                         let resp = ui.horizontal(|ui| {
                             let (ir, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
@@ -2045,20 +2118,9 @@ impl StrataApp {
                             lbl
                         });
                         if resp.inner.clicked() {
-                            if active {
-                                self.filter.selected_categories.clear();
-                                self.schedule_compute(ctx, 0.0);
-                            } else {
-                                self.filter.selected_categories.clear();
-                                self.filter.selected_categories.insert(cat);
-                                // Auto-scan All Drives once so user immediately gets every Folder/Excel/Doc/Image across all drives!
-                                // Reuses loaded index on subsequent clicks for instant switching!
-                                if self.scope != BrowseScope::AllDrives {
-                                    self.open_all_drives(ctx);
-                                } else {
-                                    self.schedule_compute(ctx, 0.0);
-                                }
-                            }
+                            // Single-click multi-select toggle — NEVER clears other filters or restarts scan!
+                            self.filter.toggle_category(cat);
+                            self.schedule_compute(ctx, 0.0);
                         }
                     }
 
@@ -2072,7 +2134,7 @@ impl StrataApp {
                         (SafetyFilter::Risky, self.safety_counts.risky, p.danger),
                         (SafetyFilter::System, self.safety_counts.system, p.system),
                     ] {
-                        let active = self.filter.safety == sf;
+                        let active = self.filter.selected_safety.contains(&sf);
                         let resp = ui.horizontal(|ui| {
                             let lbl = ui.selectable_label(
                                 active,
@@ -2088,7 +2150,7 @@ impl StrataApp {
                             lbl
                         });
                         if resp.inner.clicked() {
-                            self.filter.safety = if active { SafetyFilter::All } else { sf };
+                            self.filter.toggle_safety(sf);
                             self.schedule_compute(ctx, 0.0);
                         }
                     }
@@ -3578,7 +3640,7 @@ impl StrataApp {
                         });
                     });
                 if let Some(c) = filter_cat {
-                    self.filter.toggle_category(c, false);
+                    self.filter.toggle_category(c);
                     self.schedule_compute(ctx, 0.0);
                     open = false;
                 }

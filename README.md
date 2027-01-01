@@ -33,8 +33,11 @@ That automatically downloads the latest release, installs Strata Explorer (no ad
 
 ---
 
-## Highlights (v0.4.0)
+## Highlights (v0.4.1)
 
+- **Instant Multi-Filter Composition (Zero Re-Scan from 1)**
+  - Combine **Drives + Status + Multiple Types** in single clicks — e.g. **`C: + Non-System + Important + Sheets/Docs`** — with a live **Active filters** summary bar and one-click `Clear All`.
+  - Clicking **Drives**, **Types**, or **Status** filters while in **All Drives** mode never resets or re-scans from 1.
 - **Unlimited All-Drive Scanning (No 300k Cap)**
   - Indexes **every accessible file** across all drives with no artificial safe cap.
   - Ultra-lean memory footprint (`Arc<FileEntry>` + slim hash index instead of duplicating full `PathBuf`s, adaptive single-flight background compute, and capped magic-byte queues).
